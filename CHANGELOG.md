@@ -9,6 +9,14 @@
   (posterior predictive tests of goodness of fit and consistency, on all or some summaries) and
   `calibrated_pvalue` (the place of a statistic among simulations).
 - `Ensemble.sample`.
+- Lazy data vectors (`sbikit.lazy`): `LazyRows`, `LazyColumns`, `Dataset(..., lazy=True)`; `np.memmap` and h5py
+  datasets are accepted as they are.
+- `NetConfig(data_location="host")`: the network compressors read one minibatch at a time from an array or lazy
+  array (`host_workers`, `host_scaler_rows`), for training sets larger than the GPU or the memory. Compressor
+  calls read `eval_batch_size` rows at a time and no longer copy an in-memory array to float64 first.
+- `NetConfig(schedule="plateau", plateau_factor=, plateau_patience=)`; the training callback also gets `"lr"`.
+- VMIM mixture density network: `mdn_layers` (0: linear in the summaries), `keep_mdn=True` keeps and saves it with
+  the weights of the best epoch; `VMIMCompressor.mdn_sample`, `mdn_log_prob`; `MDN.mixture`, `log_prob`, `sample`.
 
 ## 0.2.0
 

@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from ._utils import as_numpy, check_finite, unknown
+from .lazy import LazyRows
 
 __all__ = ["Dataset", "FiducialSet", "Splits", "random_splits", "resolve_splits"]
 
@@ -84,6 +85,11 @@ class Dataset:
             N-body run); carried through :meth:`subset` for diagnostics and re-labelling.
         allow_nonfinite: accept NaN or inf in ``theta`` and ``x`` (keyword only). By default they
             raise, because one such value turns a training loss into NaN.
+        lazy: keep ``x`` as it is given instead of copying it into memory (keyword only): a
+            ``np.memmap``, an h5py dataset or a view from :mod:`sbikit.lazy`, for data vectors
+            that are too large for one array. ``x`` is then not converted and not checked for
+            NaN or inf, and :meth:`subset` returns a view (:class:`~sbikit.lazy.LazyRows`)
+            without reading anything. Train on it with ``NetConfig(data_location="host")``.
 
     Raises:
         ValueError: for wrong dimensions, lengths that do not match, non-finite values (unless
@@ -98,18 +104,25 @@ class Dataset:
     blocks: Optional[Mapping[str, np.ndarray]] = None
     meta: Optional[Mapping[str, np.ndarray]] = None
     allow_nonfinite: bool = field(default=False, kw_only=True)
+    lazy: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         self.theta = as_numpy(self.theta, np.float64)
-        self.x = as_numpy(self.x, np.float32)
+        if self.lazy:
+            if not hasattr(self.x, "shape") or not hasattr(self.x, "__getitem__"):
+                raise TypeError("lazy=True needs x with a shape and row indexing (np.memmap, an h5py dataset, "
+                                f"sbikit.lazy.LazyRows, ...), got {type(self.x).__name__}")
+        else:
+            self.x = as_numpy(self.x, np.float32)
         self.param_names = _names(self.param_names)
-        if self.theta.ndim != 2 or self.x.ndim != 2 or len(self.theta) != len(self.x):
-            raise ValueError(f"theta {self.theta.shape} and x {self.x.shape} must be (N, P) and (N, D)")
+        if self.theta.ndim != 2 or len(self.x.shape) != 2 or len(self.theta) != self.x.shape[0]:
+            raise ValueError(f"theta {self.theta.shape} and x {tuple(self.x.shape)} must be (N, P) and (N, D)")
         if self.theta.shape[1] != len(self.param_names):
             raise ValueError(f"{self.theta.shape[1]} parameter columns but {len(self.param_names)} names")
         if not self.allow_nonfinite:
             check_finite(self.theta, "theta")
-            check_finite(self.x, "x")
+            if not self.lazy:
+                check_finite(self.x, "x")
         if self.groups is not None:
             self.groups = _array(self.groups)
             if self.groups.shape != (len(self.x),):
@@ -145,10 +158,10 @@ class Dataset:
         """The simulations ``idx`` (indices or a boolean mask) as a new Dataset; ``groups`` and
         ``meta`` are subset too, ``blocks`` are kept."""
         idx = _array(idx)
-        return Dataset(self.theta[idx], self.x[idx], self.param_names,
+        return Dataset(self.theta[idx], LazyRows(self.x, idx) if self.lazy else self.x[idx], self.param_names,
                        None if self.groups is None else self.groups[idx], self.blocks,
                        None if self.meta is None else {k: v[idx] for k, v in self.meta.items()},
-                       allow_nonfinite=self.allow_nonfinite)
+                       allow_nonfinite=self.allow_nonfinite, lazy=self.lazy)
 
 
 @dataclass

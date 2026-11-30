@@ -30,9 +30,10 @@ if "tensorflow" not in _sys.modules:
     _sys.modules.setdefault("tensorboard.compat.notf", _types.ModuleType("tensorboard.compat.notf"))
 
 from ._utils import NotFittedError, _setup_logging, resolve_device, set_verbosity
-from . import blinding, compress, gof, hpt, io, metrics, transforms
+from . import blinding, compress, gof, hpt, io, lazy, metrics, transforms
 from .data import Dataset, FiducialSet, Splits, random_splits, resolve_splits
 from .io import load, read_meta, run_record, save
+from .lazy import LazyColumns, LazyRows
 from .nle import NLE, Ensemble, FlowConfig, TrainConfig, register_flow
 from .priors import KDE, CurveBound2D, Gaussian, Polygon2D, Prior, register_constraint, register_term
 from .sampling import MCMCConfig, Posteriors, find_map, register_move, sample_posteriors
@@ -44,7 +45,8 @@ __all__ = ["Dataset", "FiducialSet", "Splits", "random_splits", "resolve_splits"
            "sample_posteriors", "find_map", "ZScore", "RobustAsinh", "compress", "gof", "hpt", "io", "metrics", "load",
            "save",
            "run_record", "read_meta", "blinding", "transforms", "Transform", "Identity", "Columns", "set_verbosity",
-           "resolve_device", "NotFittedError", "register_flow", "register_scaler", "register_term",
+           "resolve_device", "NotFittedError", "register_flow", "register_scaler", "register_term", "lazy", "LazyRows",
+           "LazyColumns",
            "register_constraint", "register_move"]
 
 _setup_logging()

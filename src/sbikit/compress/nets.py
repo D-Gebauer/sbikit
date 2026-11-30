@@ -4,6 +4,14 @@ By default both use a LeakyReLU MLP trunk plus a linear skip connection (:class:
 one-cycle schedule, gradient clipping and early stopping on the validation loss. Inputs are scaled
 inside the compressor (median/MAD + asinh by default), targets are z-scored.
 
+Data vectors that do not fit on the training device, or in memory, are trained on with
+``NetConfig(data_location="host")``: ``x`` stays where it is (an array, an ``np.memmap``, an h5py
+dataset or a view from :mod:`sbikit.lazy`) and each minibatch is read, scaled and moved by itself.
+
+A VMIM's mixture density network is a posterior estimate in its own right. With
+``NetConfig(keep_mdn=True)`` it is kept after training (and saved), and
+:meth:`VMIMCompressor.mdn_sample` / :meth:`VMIMCompressor.mdn_log_prob` evaluate it.
+
 Customisation, from light to heavy: the fields of :class:`NetConfig`; another architecture, registered
 with :func:`sbikit.compress.register_network` and selected with ``NetConfig.network`` (it is then
 saved and loaded like the built-in one) or passed directly as ``net=`` (not saveable); another loss,
@@ -20,6 +28,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -27,9 +36,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .._utils import (ConfigBase, as_2d, check_pair, did_you_mean, holdout_split, logger, parse_widths, plain,
-                      resolve_device, seeded, to_tensor)
-from ..scaling import SCALERS, ZScore, make_scaler, scaler_from_state
+from .._utils import (ConfigBase, as_2d, as_numpy, check_finite, check_pair, did_you_mean, holdout_split, logger,
+                      parse_widths, plain, resolve_device, seeded, to_tensor)
+from ..lazy import LazyRows, _shape2d, is_lazy, take_rows
+from ..scaling import SCALERS, Identity, ZScore, make_scaler, scaler_from_state
 from .base import NETWORKS, Compressor, register
 
 __all__ = ["Net", "MDN", "NetConfig", "NetCompressor", "MSECompressor", "VMIMCompressor"]
@@ -77,28 +87,51 @@ class MDN(nn.Module):
     Args:
         n_in: size of the summaries s.
         n_out: number of parameters theta.
-        hidden: width of the two hidden layers.
+        hidden: width of the hidden layers.
         components: number of mixture components.
+        layers: number of hidden layers (LeakyReLU) between the summaries and the mixture
+            parameters; 0 makes the mixture weights, means and log widths linear in s.
     """
 
-    def __init__(self, n_in, n_out, hidden=64, components=6):
+    def __init__(self, n_in, n_out, hidden=64, components=6, layers=2):
         super().__init__()
         self.n_out, self.k = n_out, components
-        self.body = nn.Sequential(nn.Linear(n_in, hidden), nn.LeakyReLU(0.1),
-                                  nn.Linear(hidden, hidden), nn.LeakyReLU(0.1))
-        self.logits = nn.Linear(hidden, components)
-        self.means = nn.Linear(hidden, components * n_out)
-        self.logsig = nn.Linear(hidden, components * n_out)
+        body, d = [], n_in
+        for _ in range(layers):
+            body += [nn.Linear(d, hidden), nn.LeakyReLU(0.1)]
+            d = hidden
+        self.body = nn.Sequential(*body)
+        self.logits = nn.Linear(d, components)
+        self.means = nn.Linear(d, components * n_out)
+        self.logsig = nn.Linear(d, components * n_out)
 
-    def nll(self, s, theta):
-        """Mean -log q(theta | s) over the batch (log sigma is clamped to [-7, 7])."""
+    def mixture(self, s):
+        """The mixture for summaries ``s`` (B, n_in): log weights (B, K), means (B, K, n_out) and
+        log standard deviations (B, K, n_out), clamped to [-7, 7]."""
         h = self.body(s)
         log_w = torch.log_softmax(self.logits(h), dim=1)
         means = self.means(h).view(-1, self.k, self.n_out)
         logsig = self.logsig(h).view(-1, self.k, self.n_out).clamp(-7.0, 7.0)
+        return log_w, means, logsig
+
+    def log_prob(self, s, theta):
+        """log q(theta | s) per row, (B,)."""
+        log_w, means, logsig = self.mixture(s)
         log_comp = -0.5 * (((theta[:, None] - means) / logsig.exp()) ** 2
                            + 2 * logsig + np.log(2 * np.pi)).sum(-1)
-        return -torch.logsumexp(log_w + log_comp, dim=1).mean()
+        return torch.logsumexp(log_w + log_comp, dim=1)
+
+    def nll(self, s, theta):
+        """Mean -log q(theta | s) over the batch (log sigma is clamped to [-7, 7])."""
+        return -self.log_prob(s, theta).mean()
+
+    def sample(self, s, n: int, generator=None):
+        """``n`` draws of theta from q(theta | s) for every row of ``s``: (B, n, n_out)."""
+        log_w, means, logsig = self.mixture(s)
+        comp = torch.multinomial(log_w.exp(), n, replacement=True, generator=generator)        # (B, n)
+        idx = comp[..., None].expand(-1, -1, self.n_out)
+        mu, sd = means.gather(1, idx), logsig.gather(1, idx).exp()
+        return mu + sd * torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
 
 
 @dataclass
@@ -112,7 +145,7 @@ class NetConfig(ConfigBase):
         widths: hidden layer widths of the compression network; a sequence, an int or a string
             such as ``"256,128,64"``.
         dropout: dropout probability, in [0, 1).
-        lr: learning rate (the maximum of the one-cycle schedule).
+        lr: learning rate (the maximum of the one-cycle schedule, the start of the plateau one).
         weight_decay: weight decay of the optimizer.
         batch_size: minibatch size. A last minibatch of a single row is left out of its epoch.
         epochs: maximum number of epochs (the length of the one-cycle schedule).
@@ -123,7 +156,12 @@ class NetConfig(ConfigBase):
             or one added with :func:`sbikit.scaling.register_scaler`.
         asinh_k: the ``k`` of ``"robust_asinh"``.
         mdn_hidden: hidden width of the VMIM's mixture density network.
+        mdn_layers: its number of hidden layers; 0 gives a mixture whose weights, means and log
+            widths are linear in the summaries.
         components: mixture components of the VMIM's mixture density network.
+        keep_mdn: keep the VMIM's mixture density network after training (with the weights of
+            the best epoch) and save it with the compressor, for
+            :meth:`VMIMCompressor.mdn_sample` and :meth:`VMIMCompressor.mdn_log_prob`.
         vicreg: weight of the VICReg variance and covariance terms in the VMIM training loss
             (0: off).
         vicreg_var, vicreg_cov: relative weights of the two terms.
@@ -131,8 +169,24 @@ class NetConfig(ConfigBase):
             validation set.
         min_delta: smallest decrease of the validation loss that counts as an improvement.
         optimizer: ``"adamw"`` or ``"adam"``.
-        schedule: ``"onecycle"`` (warm-up, then cosine decay over ``epochs``) or ``"constant"``.
+        schedule: ``"onecycle"`` (warm-up, then cosine decay over ``epochs``), ``"constant"`` or
+            ``"plateau"`` (``lr`` is multiplied by ``plateau_factor`` whenever the validation
+            loss has not improved for ``plateau_patience`` epochs; choose it smaller than
+            ``patience``, or training stops before the rate is ever reduced).
             A one-cycle schedule of fewer than 3 steps runs at constant ``lr``.
+        plateau_factor, plateau_patience: see ``schedule``.
+        data_location: where the training data vectors are kept. ``"device"``: scaled copies of
+            the training and validation sets on the training device (fastest, the default).
+            ``"host"``: ``x`` stays as it is given (an array, ``np.memmap``, h5py dataset or
+            :mod:`sbikit.lazy` view; it is not copied or checked for NaN) and every minibatch is
+            read, scaled and moved by itself, so the data need not fit on the device or in
+            memory.
+        host_workers: threads that read minibatches ahead with ``data_location="host"`` (0: read
+            in the training loop).
+        host_scaler_rows: with ``data_location="host"``, the input scaler is fitted on at most
+            this many randomly chosen training rows (None: on all of them, read at once).
+        eval_batch_size: rows per forward pass when compressing, and for the validation set with
+            ``data_location="host"``.
         network: name of the architecture: ``"mlp"`` (:class:`Net`) or one added with
             :func:`sbikit.compress.register_network`.
         network_kwargs: options of a registered architecture (its factory reads them from the
@@ -152,7 +206,9 @@ class NetConfig(ConfigBase):
     asinh_k: float = 5.0
     # VMIM only
     mdn_hidden: int = 64
+    mdn_layers: int = 2            # hidden layers of the MDN; 0: linear in the summaries
     components: int = 6
+    keep_mdn: bool = False         # keep (and save) the MDN after training
     vicreg: float = 0.0            # weight of the VICReg terms (0: off)
     vicreg_var: float = 25.0
     vicreg_cov: float = 1.0
@@ -160,14 +216,22 @@ class NetConfig(ConfigBase):
     val_fraction: float = 0.1
     min_delta: float = 1e-7
     optimizer: str = "adamw"       # adamw | adam
-    schedule: str = "onecycle"     # onecycle | constant
+    schedule: str = "onecycle"     # onecycle | constant | plateau
+    plateau_factor: float = 0.5
+    plateau_patience: int = 10
+    data_location: str = "device"  # device | host
+    host_workers: int = 2
+    host_scaler_rows: Optional[int] = 20000
+    eval_batch_size: int = 4096
     network: str = "mlp"           # a name in sbikit.compress.NETWORKS
     network_kwargs: dict = field(default_factory=dict)
 
-    _choices = {"optimizer": ("adamw", "adam"), "schedule": ("onecycle", "constant")}
-    _ints = ("batch_size", "epochs", "patience", "mdn_hidden", "components")
+    _choices = {"optimizer": ("adamw", "adam"), "schedule": ("onecycle", "constant", "plateau"),
+                "data_location": ("device", "host")}
+    _ints = ("batch_size", "epochs", "patience", "mdn_hidden", "components", "eval_batch_size")
+    _ints0 = ("mdn_layers", "plateau_patience", "host_workers")           # integers that may be 0
     _floats = ("dropout", "lr", "weight_decay", "pct_start", "asinh_k", "vicreg", "vicreg_var", "vicreg_cov",
-               "val_fraction", "min_delta")
+               "val_fraction", "min_delta", "plateau_factor")
 
     def _normalise(self) -> None:
         name = type(self).__name__
@@ -181,14 +245,18 @@ class NetConfig(ConfigBase):
         except (TypeError, ValueError, OverflowError):
             raise ValueError(f"{name}.widths must be positive integers, e.g. (256, 128) or '256,128', got "
                              f"{self.widths!r}") from None
-        for key in self._ints:
+        optional = ("host_scaler_rows",) if self.host_scaler_rows is not None else ()
+        for key in self._ints + self._ints0 + optional:
             value = getattr(self, key)
             try:
-                if int(value) != value:
+                if isinstance(value, bool) or int(value) != value:
                     raise ValueError
             except (TypeError, ValueError, OverflowError):
                 raise ValueError(f"{name}.{key} must be an integer, got {value!r}") from None
             setattr(self, key, int(value))
+        if not isinstance(self.keep_mdn, (bool, np.bool_)):
+            raise ValueError(f"{name}.keep_mdn must be True or False, got {self.keep_mdn!r}")
+        self.keep_mdn = bool(self.keep_mdn)
         for key in self._floats + (("grad_clip",) if self.grad_clip is not None else ()):
             value = getattr(self, key)
             try:
@@ -207,6 +275,11 @@ class NetConfig(ConfigBase):
           f"{self.weight_decay}")
         for key in self._ints:
             r(getattr(self, key) >= 1, f"{key} must be at least 1, got {getattr(self, key)}")
+        for key in self._ints0:
+            r(getattr(self, key) >= 0, f"{key} must be >= 0, got {getattr(self, key)}")
+        r(self.host_scaler_rows is None or self.host_scaler_rows >= 2, f"host_scaler_rows must be at least 2 or "
+          f"None, got {self.host_scaler_rows}")
+        r(0.0 < self.plateau_factor < 1.0, f"plateau_factor must be in (0, 1), got {self.plateau_factor}")
         r(self.grad_clip is None or self.grad_clip >= 0, f"grad_clip must be positive, or None / 0 for no "
           f"clipping; got {self.grad_clip}")
         r(0.0 < self.pct_start < 1.0, f"pct_start must be in (0, 1), got {self.pct_start}")
@@ -329,7 +402,29 @@ class NetCompressor(Compressor):
 
     # --
     def _scale_in(self, x):
+        if isinstance(self.in_scaler, Identity):         # no float64 round trip for unscaled inputs
+            return to_tensor(np.ascontiguousarray(x, dtype=np.float32))
         return to_tensor(np.asarray(self.in_scaler(np.asarray(x, dtype=np.float64))), dtype=torch.float32)
+
+    @staticmethod
+    def _check_host(x, theta, x_name="x", theta_name="theta", n_x=None, n_theta=None):
+        """``x`` as it is (an (N, D) array or lazy array, not copied or scanned) and ``theta`` as a
+        validated float64 array, for ``data_location="host"``."""
+        if isinstance(x, torch.Tensor):
+            x = x.detach().cpu().numpy()
+        elif not hasattr(x, "shape"):
+            x = np.asarray(x)
+        n, d = _shape2d(x, x_name)
+        theta = as_2d(theta, theta_name, n_theta, what="simulations")
+        if n != len(theta):
+            raise ValueError(f"{x_name} has {n} rows but {theta_name} has {len(theta)}; they must be the same "
+                             "simulations in the same order")
+        if n == 0 or d == 0:
+            raise ValueError(f"{x_name} is empty (shape {(n, d)})")
+        if n_x is not None and d != n_x:
+            raise ValueError(f"{x_name} has {d} columns, expected {n_x}")
+        check_finite(theta, theta_name)
+        return x, theta
 
     def _schedule(self, opt, total_steps: int):
         """The learning-rate scheduler (stepped once per minibatch), or None for a constant rate."""
@@ -340,9 +435,13 @@ class NetCompressor(Compressor):
         return torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=c.lr, total_steps=total_steps, pct_start=pct,
                                                    anneal_strategy="cos")
 
-    def _finish(self, best_state, heads: bool = True) -> bool:
-        """Drop the training heads (if they were built) and load the best weights; without any,
-        mark the compressor as unfitted."""
+    def _finish(self, best_state, heads: bool = True, extra=None, best_heads=None) -> bool:
+        """Give the training heads the weights of the best epoch and drop them (if they were
+        built), then load the best weights; without any, mark the compressor as unfitted."""
+        if best_state is not None and extra and best_heads:
+            for module, weights in zip(extra, best_heads):
+                module.load_state_dict(weights)
+                module.eval()
         if heads:
             self.drop_heads()
         if best_state is None:
@@ -358,7 +457,9 @@ class NetCompressor(Compressor):
 
         Args:
             x, theta: (N, D) data vectors and (N, P) parameters of the training set (array-likes
-                or tensors).
+                or tensors). With ``config.data_location="host"``, ``x`` (and ``x_val``) may be
+                any array or lazy array (:mod:`sbikit.lazy`); it is read one minibatch at a time
+                and is not checked for NaN or inf beforehand.
             x_val, theta_val: the same for the validation set. Without one, a random
                 ``config.val_fraction`` of the given simulations is held out (drawn with ``seed``).
             atoms: (column, value, half_width) per point mass of the training labels, in raw
@@ -367,7 +468,8 @@ class NetCompressor(Compressor):
                 not treat atom rows specially.
             callback: called after every epoch with a dict ``{"epoch" (counted from 0),
                 "train_loss", "val_loss", "best" (best validation loss so far), "model" (this
-                compressor)}``; if it returns True, training stops and the best weights are kept.
+                compressor), "lr" (the learning rate after the epoch)}``; if it returns True,
+                training stops and the best weights are kept.
             verbose: log one line per epoch.
 
         Returns:
@@ -379,17 +481,19 @@ class NetCompressor(Compressor):
                 invalid ``atoms``.
         """
         c, name = self.config, type(self).__name__
-        x, theta = check_pair(x, theta)
+        host = c.data_location == "host"
+        check = self._check_host if host else check_pair
+        x, theta = check(x, theta)
         if (x_val is None) != (theta_val is None):
             raise ValueError("x_val and theta_val must be given together (or both left out)")
         if x_val is not None:
-            x_val, theta_val = check_pair(x_val, theta_val, "x_val", "theta_val", n_x=x.shape[1],
-                                          n_theta=theta.shape[1])
+            x_val, theta_val = check(x_val, theta_val, "x_val", "theta_val", n_x=x.shape[1], n_theta=theta.shape[1])
         else:
-            trn, val = holdout_split(len(x), c.val_fraction, self.seed)
-            logger.info(f"{name}: no validation set given, holding out {len(val)} of {len(x)} simulations "
+            trn, val = holdout_split(len(theta), c.val_fraction, self.seed)
+            logger.info(f"{name}: no validation set given, holding out {len(val)} of {len(theta)} simulations "
                         f"(val_fraction = {c.val_fraction})")
-            x, theta, x_val, theta_val = x[trn], theta[trn], x[val], theta[val]
+            x, x_val = (LazyRows(x, trn), LazyRows(x, val)) if host else (x[trn], x[val])
+            theta, theta_val = theta[trn], theta[val]
         atoms = _check_atoms(atoms, theta.shape[1])
         span = np.ptp(theta, axis=0)
         constant = np.flatnonzero(span <= 1e-12 * np.maximum(1.0, np.abs(theta.mean(0))))
@@ -401,12 +505,21 @@ class NetCompressor(Compressor):
             return self._fit(x, theta, x_val, theta_val, atoms, callback, verbose)
 
     def _fit(self, x, theta, x_val, theta_val, atoms, callback, verbose) -> float:
-        """The training loop of :meth:`fit`, on validated float64 arrays."""
+        """The training loop of :meth:`fit`, on validated arrays (``x`` float64 in memory, or as
+        given with ``data_location="host"``)."""
         c, name, dev = self.config, type(self).__name__, self.device
+        host = c.data_location == "host"
         kw = {"k": c.asinh_k} if c.input_scaling == "robust_asinh" else {}
-        self.in_scaler = make_scaler(c.input_scaling, **kw).fit(x)
+        self.in_scaler = make_scaler(c.input_scaling, **kw)
+        if not host:
+            self.in_scaler.fit(x)
+        elif not isinstance(self.in_scaler, Identity):
+            rows = np.arange(len(x))
+            if c.host_scaler_rows is not None and c.host_scaler_rows < len(x):
+                rows = np.sort(np.random.default_rng(self.seed).choice(len(x), c.host_scaler_rows, replace=False))
+            self.in_scaler.fit(take_rows(x, rows))
         self.t_scaler = ZScore().fit(theta)
-        xt, xv = self._scale_in(x).to(dev), self._scale_in(x_val).to(dev)
+        xt, xv = (None, None) if host else (self._scale_in(x).to(dev), self._scale_in(x_val).to(dev))
         tt = to_tensor(np.asarray(self.t_scaler(theta)), dtype=torch.float32, device=dev)
         tv = to_tensor(np.asarray(self.t_scaler(theta_val)), dtype=torch.float32, device=dev)
         jitter = []                      # (mask over training rows, column, half width in z-units)
@@ -420,20 +533,54 @@ class NetCompressor(Compressor):
                               f"is {nearest!r}); this atom is ignored.", UserWarning, stacklevel=3)
         self.atoms = atoms
         self.history, self.train_history, self.best_val_loss = [], [], float("inf")
-        self.n_in = xt.shape[1]
+        self.n_in = int(x.shape[1])
         self.net = None
         net = self.build_net(self.n_in).to(dev).eval()
+        probe = self._scale_in(take_rows(x, np.arange(min(2, len(x))))).to(dev) if host else xt[:2]
         with torch.no_grad():
-            shape = tuple(net(xt[:2]).shape)
-        if shape != (len(xt[:2]), self.n_out):
-            raise ValueError(f"{name}: the network maps {tuple(xt[:2].shape)} to {shape}, expected "
-                             f"({len(xt[:2])}, {self.n_out}) = (rows, n_out)")
-        n = len(xt)
+            shape = tuple(net(probe).shape)
+        if shape != (len(probe), self.n_out):
+            raise ValueError(f"{name}: the network maps {tuple(probe.shape)} to {shape}, expected "
+                             f"({len(probe)}, {self.n_out}) = (rows, n_out)")
+        n = len(tt)
         bs = min(c.batch_size, n)
         steps = -(-n // bs)
         if steps > 1 and n % bs == 1:    # a last minibatch of one row has no batch statistics: leave it out
             steps -= 1
-        self.net, extra, best, best_state, wait = net, None, np.inf, None, 0
+        pool = ThreadPoolExecutor(c.host_workers) if host and c.host_workers > 0 else None
+
+        def read(rows):
+            return self._scale_in(take_rows(x, rows))
+
+        def batches(perm):
+            """(row indices on the device, scaled data vectors on the device) for each minibatch of an epoch.
+            On the host the rows of a minibatch are read in increasing order, up to host_workers batches ahead."""
+            if not host:
+                for i in range(steps):
+                    idx = perm[i * bs:(i + 1) * bs]
+                    yield idx, xt[idx]
+                return
+            order = perm.cpu().numpy()
+            chunks = iter([np.sort(order[i * bs:(i + 1) * bs]) for i in range(steps)])
+            if pool is None:
+                for rows in chunks:
+                    yield to_tensor(rows, device=dev), read(rows).to(dev)
+                return
+            pending = [(rows, pool.submit(read, rows)) for _, rows in zip(range(c.host_workers + 1), chunks)]
+            while pending:
+                rows, future = pending.pop(0)
+                following = next(chunks, None)
+                if following is not None:
+                    pending.append((following, pool.submit(read, following)))
+                yield to_tensor(rows, device=dev), future.result().to(dev)
+
+        def summaries_val():
+            if not host:
+                return self.net(xv)
+            eb = c.eval_batch_size
+            return torch.cat([self.net(self._scale_in(x_val[a:a + eb]).to(dev)) for a in range(0, len(tv), eb)])
+
+        self.net, extra, best, best_state, best_heads, wait = net, None, np.inf, None, None, 0
         try:
             extra = self.build_heads(tt.shape[1])
             modules = [self.net, *extra]
@@ -441,13 +588,16 @@ class NetCompressor(Compressor):
             opt = (torch.optim.Adam if c.optimizer == "adam" else torch.optim.AdamW)(
                 params, lr=c.lr, weight_decay=c.weight_decay)
             sched = self._schedule(opt, c.epochs * steps)
+            plateau = None
+            if c.schedule == "plateau":
+                plateau = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=c.plateau_factor,
+                                                                     patience=c.plateau_patience)
             for epoch in range(c.epochs):
                 for m in modules:
                     m.train()
                 perm = torch.randperm(n, device=dev)
                 total = torch.zeros((), device=dev)
-                for i in range(steps):
-                    idx = perm[i * bs:(i + 1) * bs]
+                for idx, xb in batches(perm):
                     tb = tt[idx]
                     if jitter:
                         tb = tb.clone()
@@ -455,7 +605,7 @@ class NetCompressor(Compressor):
                             mb = m[idx]
                             if mb.any():
                                 tb[mb, col] += (2 * torch.rand(int(mb.sum()), device=dev) - 1) * half
-                    loss = self.loss(self.net(xt[idx]), tb)
+                    loss = self.loss(self.net(xb), tb)
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
                     if c.grad_clip:
@@ -468,19 +618,23 @@ class NetCompressor(Compressor):
                 for m in modules:
                     m.eval()
                 with torch.no_grad():
-                    val = float(self.val_loss(self.net(xv), tv))
+                    val = float(self.val_loss(summaries_val(), tv))
                 self.history.append(val)
                 self.train_history.append(train)
+                if plateau is not None and np.isfinite(val):
+                    plateau.step(val)
                 if np.isfinite(val) and val < best - c.min_delta:
                     best, wait = val, 0
                     best_state = {k: v.detach().clone() for k, v in self.net.state_dict().items()}
+                    best_heads = [{k: v.detach().clone() for k, v in m.state_dict().items()} for m in extra]
                 else:
                     wait += 1
                 if verbose:
                     logger.info(f"{name} epoch {epoch + 1}/{c.epochs}: train {train:.5f}, val {val:.5f}, "
                                 f"best {best:.5f}")
                 stop = callback is not None and bool(callback({"epoch": epoch, "train_loss": train, "val_loss": val,
-                                                               "best": float(best), "model": self}))
+                                                               "best": float(best), "model": self,
+                                                               "lr": opt.param_groups[0]["lr"]}))
                 if not np.isfinite(train):
                     if best_state is not None:
                         warnings.warn(f"{name}: the training loss became non-finite in epoch {epoch + 1}; stopped "
@@ -490,18 +644,22 @@ class NetCompressor(Compressor):
                 if stop or wait >= c.patience:
                     break
         except BaseException:            # also KeyboardInterrupt: keep the best weights so far
-            self._finish(best_state, heads=extra is not None)
+            self._finish(best_state, heads=extra is not None, extra=extra, best_heads=best_heads)
             self.best_val_loss = float(best)
             raise
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
         self.best_val_loss = float(best)
-        if not self._finish(best_state):
+        if not self._finish(best_state, extra=extra, best_heads=best_heads):
             warnings.warn(f"{name}: no epoch gave a finite validation loss, the compressor is left unfitted. "
                           "Lower lr, set grad_clip, or check the scale of the inputs.", RuntimeWarning, stacklevel=3)
         return float(best)
 
     def __call__(self, x):
         """Summaries (N, n_out), float32, of the data vectors ``x`` (N, D); a single data vector
-        (D,) gives (n_out,).
+        (D,) gives (n_out,). ``x`` may be a lazy array (:mod:`sbikit.lazy`); ``config.eval_batch_size``
+        rows are read and compressed at a time.
 
         Raises:
             NotFittedError: before :meth:`fit`.
@@ -509,12 +667,17 @@ class NetCompressor(Compressor):
         """
         if self.net is None:
             raise self._not_fitted()
-        x, single = self._batch(x, self.n_in)
+        if (is_lazy(x) or isinstance(x, np.ndarray)) and len(x.shape) == 2:      # read in chunks, no full copy
+            single = False
+            if _shape2d(x)[1] != self.n_in:
+                raise ValueError(f"x has {x.shape[1]} columns, the compressor was fitted on {self.n_in}")
+        else:
+            x, single = self._batch(x, self.n_in)
         self.net.eval()
-        out = []
+        out, eb = [], self.config.eval_batch_size
         with torch.no_grad():
-            for i in range(0, max(len(x), 1), 4096):
-                out.append(self.net(self._scale_in(x[i:i + 4096]).to(self.device)).float().cpu())
+            for i in range(0, max(len(x), 1), eb):
+                out.append(self.net(self._scale_in(x[i:i + eb]).to(self.device)).float().cpu())
         s = torch.cat(out).numpy()
         return s[0] if single else s
 
@@ -635,6 +798,9 @@ class VMIMCompressor(NetCompressor):
     validation loss stays -log q so trials with different weights remain comparable. Arguments as
     :class:`NetCompressor`; ``n_out`` is free (the number of parameters is a common choice).
 
+    The mixture density network is a neural posterior estimate. It is dropped after training
+    unless ``config.keep_mdn``; :meth:`mdn_sample` and :meth:`mdn_log_prob` then evaluate it.
+
     Example:
         >>> vmim = VMIMCompressor(n_out=3, config={"widths": (128, 64), "epochs": 100}, device="cuda")
         >>> vmim.fit(x_train, theta_train, x_val, theta_val)
@@ -645,12 +811,169 @@ class VMIMCompressor(NetCompressor):
     def build_heads(self, n_theta):
         """The mixture density network q(theta | s)."""
         c = self.config
-        self.mdn = MDN(self.n_out, n_theta, c.mdn_hidden, c.components).to(self.device)
+        self.n_theta = int(n_theta)
+        self.mdn = MDN(self.n_out, n_theta, c.mdn_hidden, c.components, c.mdn_layers).to(self.device)
         return [self.mdn]
 
     def drop_heads(self):
-        """Discard the mixture density network (only the compression network is kept)."""
-        self.__dict__.pop("mdn", None)
+        """Discard the mixture density network (only the compression network is kept), unless
+        ``config.keep_mdn``."""
+        if not self.config.keep_mdn:
+            self.__dict__.pop("mdn", None)
+
+    def _finish(self, best_state, heads: bool = True, extra=None, best_heads=None) -> bool:
+        fitted = super()._finish(best_state, heads, extra, best_heads)
+        if not fitted:
+            self.__dict__.pop("mdn", None)
+        return fitted
+
+    def to(self, device):
+        """Move the network (and a kept mixture density network) to ``device``; returns itself."""
+        super().to(device)
+        if getattr(self, "mdn", None) is not None:
+            self.mdn.to(self.device)
+        return self
+
+    def state(self):
+        """As :meth:`NetCompressor.state`, plus the mixture density network if it was kept."""
+        state = super().state()
+        if getattr(self, "mdn", None) is not None:
+            state["mdn"] = {k: v.detach().cpu().clone() for k, v in self.mdn.state_dict().items()}
+            state["n_theta"] = self.n_theta
+        return state
+
+    @classmethod
+    def from_state(cls, state, device="cpu"):
+        """As :meth:`NetCompressor.from_state`; a saved mixture density network is restored."""
+        comp = super().from_state(state, device)
+        if state.get("mdn") is not None:
+            c = comp.config
+            comp.n_theta = int(state["n_theta"])
+            comp.mdn = MDN(comp.n_out, comp.n_theta, c.mdn_hidden, c.components, c.mdn_layers)
+            comp.mdn.load_state_dict(state["mdn"])
+            comp.mdn.to(comp.device).eval()
+        return comp
+
+    # -- the mixture density network as a posterior estimate
+    def _kept_mdn(self) -> MDN:
+        if self.net is None:
+            raise self._not_fitted()
+        if getattr(self, "mdn", None) is None:
+            raise RuntimeError("the mixture density network was dropped after training; fit with "
+                               "config={'keep_mdn': True} to keep it")
+        return self.mdn
+
+    def mdn_log_prob(self, x, theta) -> np.ndarray:
+        """log q(theta | x), the density of the mixture density network in parameter units.
+
+        Args:
+            x: (N, D) data vectors, or one (D,) vector for all rows of ``theta``.
+            theta: (N, P) parameters, or (P,).
+
+        Returns:
+            (N,) float64 array.
+
+        Raises:
+            RuntimeError: if the mixture density network was not kept (``config.keep_mdn``).
+            ValueError: for shapes that do not fit together.
+        """
+        mdn = self._kept_mdn()
+        s = np.atleast_2d(self(x))
+        theta = np.atleast_2d(as_numpy(theta))
+        if theta.shape[1] != self.n_theta:
+            raise ValueError(f"theta has {theta.shape[1]} columns, the compressor was trained on {self.n_theta}")
+        if len(s) == 1 and len(theta) > 1:
+            s = np.repeat(s, len(theta), axis=0)
+        if len(s) != len(theta):
+            raise ValueError(f"x has {len(s)} rows but theta has {len(theta)}")
+        t = to_tensor(np.asarray(self.t_scaler(theta)), dtype=torch.float32, device=self.device)
+        out, eb = [], self.config.eval_batch_size
+        with torch.no_grad():
+            for i in range(0, len(s), eb):
+                out.append(mdn.log_prob(to_tensor(s[i:i + eb], device=self.device), t[i:i + eb]).double().cpu())
+        return torch.cat(out).numpy() + np.asarray(self.t_scaler.log_det(theta))
+
+    def mdn_sample(self, x, n_samples: int = 2000, prior=None, seed: Optional[int] = None, *,
+                   max_draws: Optional[int] = None, return_acceptance: bool = False):
+        """Draws from q(theta | x), the posterior estimate of the mixture density network.
+
+        The network is trained on the parameter distribution of the simulations, so this is the
+        posterior under that distribution as a prior. With ``prior``, draws outside its support
+        (box and constraints) are rejected; its density terms are not applied.
+
+        Args:
+            x: (N, D) data vectors, or a single one (D,).
+            n_samples: draws per data vector.
+            prior: optional :class:`~sbikit.priors.Prior` over the P parameters.
+            seed: seed of the draws (None: from torch's global random state).
+            max_draws: with ``prior``, give up on a data vector after this many draws (default
+                ``100 * n_samples``); its samples are then NaN and a ``RuntimeWarning`` reports it.
+            return_acceptance: also return the fraction of draws inside the support, (N,).
+
+        Returns:
+            (N, n_samples, P) float64 samples in parameter units ((n_samples, P) for a single
+            data vector), and with ``return_acceptance`` the (N,) acceptance fractions.
+
+        Raises:
+            RuntimeError: if the mixture density network was not kept (``config.keep_mdn``).
+            ValueError: if ``prior`` has another number of parameters.
+        """
+        mdn = self._kept_mdn()
+        s = self(x)
+        single = s.ndim == 1
+        s = to_tensor(np.atleast_2d(s), device=self.device)
+        n, P, dev = int(n_samples), self.n_theta, self.device
+        if n < 1:
+            raise ValueError(f"n_samples must be at least 1, got {n_samples!r}")
+        if prior is not None:
+            if prior.ndim != P:
+                raise ValueError(f"prior has {prior.ndim} parameters, the compressor was trained on {P}")
+            prior = prior.to(dev)
+        max_draws = 100 * n if max_draws is None else int(max_draws)
+        gen = torch.Generator(device=dev)
+        gen.manual_seed(int(torch.randint(2 ** 31 - 1, (1,))) if seed is None else int(seed))
+        mean = to_tensor(self.t_scaler.mean, dtype=torch.float64, device=dev)
+        std = to_tensor(self.t_scaler.std, dtype=torch.float64, device=dev)
+
+        def draw(rows, m):
+            return mdn.sample(s[rows], m, generator=gen).double() * std + mean              # (len(rows), m, P)
+
+        out = torch.full((len(s), n, P), float("nan"), dtype=torch.float64)
+        accepted, drawn = np.zeros(len(s)), np.zeros(len(s))
+        with torch.no_grad():
+            for a in range(0, len(s), 256):
+                rows = torch.arange(a, min(a + 256, len(s)), device=dev)
+                if prior is None:
+                    out[a:a + 256] = draw(rows, n).cpu()
+                    continue
+                kept = [[] for _ in rows]
+                have = np.zeros(len(rows), dtype=np.int64)
+                active = np.arange(len(rows))
+                while len(active) and drawn[a + active].max() < max_draws:
+                    theta = draw(rows[active], n)
+                    inside = prior.inside(theta.float())
+                    for j, i in enumerate(active):
+                        good = theta[j][inside[j]]
+                        kept[i].append(good.cpu())
+                        have[i] += len(good)
+                    drawn[a + active] += n
+                    accepted[a + active] = have[active]
+                    active = active[have[active] < n]
+                for i in range(len(rows)):
+                    if have[i] >= n:
+                        out[a + i] = torch.cat(kept[i])[:n]
+        if prior is None:
+            fraction = np.ones(len(s))
+        else:
+            fraction = accepted / np.maximum(drawn, 1)
+            short = int(torch.isnan(out[:, 0, 0]).sum())
+            if short:
+                warnings.warn(f"mdn_sample: {short} of {len(s)} data vectors have fewer than {n} of {max_draws} draws "
+                              f"inside the prior support; their samples are NaN (the MDN posterior lies mostly "
+                              f"outside the prior there)", RuntimeWarning, stacklevel=2)
+        samples = out.numpy()
+        samples = samples[0] if single else samples
+        return (samples, fraction) if return_acceptance else samples
 
     def val_loss(self, s, t):
         """-log q(t | s), without the VICReg terms."""

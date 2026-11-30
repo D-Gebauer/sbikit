@@ -126,6 +126,12 @@ of a split. Give them a common id in `Dataset(groups=...)`: random splits keep e
 you pass raise if they separate a group (`group_strict=False` turns that off).
 `FiducialSet.split(groups_fid, groups_deriv, val_groups)` does the same for fiducial sets.
 
+Data vectors that are too large for one in-memory array can stay on disk: `Dataset(..., lazy=True)` keeps `x` as
+given (an `np.memmap`, an h5py dataset, or a view from `sbikit.lazy`) and `subset` returns views.
+`LazyRows(x, rows)` is a subset of rows and `LazyColumns([a, b, ...])` puts row-aligned arrays (for example
+statistics stored in separate files) side by side; both read only the rows that are indexed. The network
+compressors train on such data with `NetConfig(data_location="host")`.
+
 ### Compression
 
 Compressors map `(N, D)` data vectors to `(N, n_out)` summaries. `fit(...)` returns the validation loss and
@@ -159,7 +165,15 @@ imnn.fit()
   `cov=`. Degenerate parameters are dropped with a warning. `pivot_scale={name: prior width}` sets the order of
   the Gram-Schmidt orthogonalisation. `MOPED.from_vectors(vectors, params)` wraps an existing compression matrix.
 - `NetConfig` sets the network compressors: layer `widths`, `epochs`, learning rate, early stopping,
-  `input_scaling`, `optimizer`, `schedule`, `network`, and `vicreg` for VICReg terms in the VMIM loss.
+  `input_scaling`, `optimizer`, `schedule` (`"onecycle"`, `"constant"`, or `"plateau"` with `plateau_factor` and
+  `plateau_patience`), `network`, and `vicreg` for VICReg terms in the VMIM loss.
+- `data_location="host"` leaves the data vectors where they are and reads one minibatch at a time
+  (`host_workers` threads read ahead), for sets that do not fit on the GPU or in memory. Calling a compressor on a
+  lazy array reads `eval_batch_size` rows at a time.
+- The VMIM's mixture density network has `mdn_layers` hidden layers of width `mdn_hidden` (`mdn_layers=0`: linear
+  in the summaries) and `components` Gaussians. With `keep_mdn=True` it is kept and saved as a neural posterior
+  estimate: `vmim.mdn_sample(x, n_samples, prior=)` draws from q(θ | x), optionally restricted to the support of
+  a prior, and `vmim.mdn_log_prob(x, theta)` is its density.
 - `MSECompressor.predict(x)` returns the parameter estimates in parameter units.
 - If many training simulations share exactly one value of a parameter, `fit(..., atoms=[(column, value,
   half_width)])` spreads those labels over `value ± half_width`, so that the VMIM density cannot fit a spike there.
