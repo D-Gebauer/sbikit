@@ -8,9 +8,10 @@ Data vectors that do not fit on the training device, or in memory, are trained o
 ``NetConfig(data_location="host")``: ``x`` stays where it is (an array, an ``np.memmap``, an h5py
 dataset or a view from :mod:`sbikit.lazy`) and each minibatch is read, scaled and moved by itself.
 
-A VMIM's mixture density network is a posterior estimate in its own right. With
-``NetConfig(keep_mdn=True)`` it is kept after training (and saved), and
-:meth:`VMIMCompressor.mdn_sample` / :meth:`VMIMCompressor.mdn_log_prob` evaluate it.
+A VMIM's density head (``NetConfig.vmim_head``: a mixture density network or a masked autoregressive
+flow) is a posterior estimate in its own right. With ``NetConfig(keep_mdn=True)`` it is kept after
+training (and saved), and :meth:`VMIMCompressor.mdn_sample` / :meth:`VMIMCompressor.mdn_log_prob`
+evaluate it.
 
 Customisation, from light to heavy: the fields of :class:`NetConfig`; another architecture, registered
 with :func:`sbikit.compress.register_network` and selected with ``NetConfig.network`` (it is then
@@ -42,7 +43,7 @@ from ..lazy import LazyRows, _shape2d, is_lazy, take_rows
 from ..scaling import SCALERS, Identity, ZScore, make_scaler, scaler_from_state
 from .base import NETWORKS, Compressor, register
 
-__all__ = ["Net", "MDN", "NetConfig", "NetCompressor", "MSECompressor", "VMIMCompressor"]
+__all__ = ["Net", "MDN", "MAFHead", "NetConfig", "NetCompressor", "MSECompressor", "VMIMCompressor"]
 
 
 class Net(nn.Module):
@@ -82,7 +83,8 @@ NETWORKS.register("mlp", _mlp, overwrite=True)
 
 
 class MDN(nn.Module):
-    """Mixture density network: a mixture of diagonal Gaussians q(theta | s).
+    """Mixture density network: a mixture of Gaussians q(theta | s), with diagonal or full
+    covariance matrices.
 
     Args:
         n_in: size of the summaries s.
@@ -90,12 +92,18 @@ class MDN(nn.Module):
         hidden: width of the hidden layers.
         components: number of mixture components.
         layers: number of hidden layers (LeakyReLU) between the summaries and the mixture
-            parameters; 0 makes the mixture weights, means and log widths linear in s.
+            parameters; 0 makes the mixture weights, means and covariance parameters linear in s.
+        covariance: ``"diag"`` (each component has independent widths, log sigma) or ``"full"``
+            (each component has a lower-triangular Cholesky factor L of its covariance L L^T: log
+            of its diagonal, as log sigma, and its entries below the diagonal, unconstrained; the
+            layer giving them starts at zero, so training starts from diagonal components).
     """
 
-    def __init__(self, n_in, n_out, hidden=64, components=6, layers=2):
+    def __init__(self, n_in, n_out, hidden=64, components=6, layers=2, covariance: str = "diag"):
         super().__init__()
-        self.n_out, self.k = n_out, components
+        if covariance not in ("diag", "full"):
+            raise ValueError(f"covariance must be 'diag' or 'full', got {covariance!r}")
+        self.n_out, self.k, self.covariance = n_out, components, covariance
         body, d = [], n_in
         for _ in range(layers):
             body += [nn.Linear(d, hidden), nn.LeakyReLU(0.1)]
@@ -104,21 +112,46 @@ class MDN(nn.Module):
         self.logits = nn.Linear(d, components)
         self.means = nn.Linear(d, components * n_out)
         self.logsig = nn.Linear(d, components * n_out)
+        if covariance == "full":
+            self.offdiag = nn.Linear(d, components * (n_out * (n_out - 1) // 2))
+            nn.init.zeros_(self.offdiag.weight)
+            nn.init.zeros_(self.offdiag.bias)
+            self.register_buffer("tril_index", torch.tril_indices(n_out, n_out, offset=-1), persistent=False)
 
-    def mixture(self, s):
-        """The mixture for summaries ``s`` (B, n_in): log weights (B, K), means (B, K, n_out) and
-        log standard deviations (B, K, n_out), clamped to [-7, 7]."""
+    def _params(self, s):
+        """log weights (B, K), means (B, K, n_out), log sigma (B, K, n_out) clamped to [-7, 7], and
+        for full covariance the Cholesky factors (B, K, n_out, n_out) (None for diagonal)."""
         h = self.body(s)
         log_w = torch.log_softmax(self.logits(h), dim=1)
         means = self.means(h).view(-1, self.k, self.n_out)
         logsig = self.logsig(h).view(-1, self.k, self.n_out).clamp(-7.0, 7.0)
-        return log_w, means, logsig
+        if self.covariance == "diag":
+            return log_w, means, logsig, None
+        below = torch.zeros_like(logsig).unsqueeze(-1).expand(-1, -1, -1, self.n_out).clone()
+        below[:, :, self.tril_index[0], self.tril_index[1]] = self.offdiag(h).view(-1, self.k, self.tril_index.shape[1])
+        return log_w, means, logsig, torch.diag_embed(logsig.exp()) + below
+
+    def mixture(self, s):
+        """The mixture for summaries ``s`` (B, n_in): log weights (B, K), means (B, K, n_out) and
+        log standard deviations (B, K, n_out), clamped to [-7, 7] (for full covariance: the log of
+        the diagonal of the Cholesky factors, see :meth:`scale_tril`)."""
+        return self._params(s)[:3]
+
+    def scale_tril(self, s):
+        """Cholesky factors L (B, K, n_out, n_out) of the component covariances L L^T (diagonal
+        matrices of sigma for ``covariance="diag"``)."""
+        _, _, logsig, L = self._params(s)
+        return torch.diag_embed(logsig.exp()) if L is None else L
 
     def log_prob(self, s, theta):
         """log q(theta | s) per row, (B,)."""
-        log_w, means, logsig = self.mixture(s)
-        log_comp = -0.5 * (((theta[:, None] - means) / logsig.exp()) ** 2
-                           + 2 * logsig + np.log(2 * np.pi)).sum(-1)
+        log_w, means, logsig, L = self._params(s)
+        diff = theta[:, None] - means
+        if L is None:
+            log_comp = -0.5 * ((diff / logsig.exp()) ** 2 + 2 * logsig + np.log(2 * np.pi)).sum(-1)
+        else:
+            y = torch.linalg.solve_triangular(L, diff.unsqueeze(-1), upper=False).squeeze(-1)
+            log_comp = -0.5 * (y ** 2 + np.log(2 * np.pi)).sum(-1) - logsig.sum(-1)
         return torch.logsumexp(log_w + log_comp, dim=1)
 
     def nll(self, s, theta):
@@ -127,11 +160,54 @@ class MDN(nn.Module):
 
     def sample(self, s, n: int, generator=None):
         """``n`` draws of theta from q(theta | s) for every row of ``s``: (B, n, n_out)."""
-        log_w, means, logsig = self.mixture(s)
+        log_w, means, logsig, L = self._params(s)
         comp = torch.multinomial(log_w.exp(), n, replacement=True, generator=generator)        # (B, n)
         idx = comp[..., None].expand(-1, -1, self.n_out)
-        mu, sd = means.gather(1, idx), logsig.gather(1, idx).exp()
-        return mu + sd * torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
+        mu = means.gather(1, idx)
+        if L is None:
+            sd = logsig.gather(1, idx).exp()
+            return mu + sd * torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
+        z = torch.randn(mu.shape, generator=generator, device=mu.device, dtype=mu.dtype)
+        Lc = L.gather(1, comp[..., None, None].expand(-1, -1, self.n_out, self.n_out))      # (B, n, P, P)
+        return mu + (Lc @ z.unsqueeze(-1)).squeeze(-1)
+
+
+class MAFHead(nn.Module):
+    """Conditional masked autoregressive flow q(theta | s) (zuko's MAF), with the interface of
+    :class:`MDN` (``log_prob``, ``nll``, ``sample``).
+
+    Args:
+        n_in: size of the summaries s (the context of the flow).
+        n_out: number of parameters theta.
+        hidden: width of the hidden layers of each autoregressive network.
+        transforms: number of autoregressive transforms.
+        layers: hidden layers per autoregressive network.
+    """
+
+    def __init__(self, n_in, n_out, hidden=64, transforms=4, layers=2):
+        super().__init__()
+        import zuko
+        self.n_out = n_out
+        self.flow = zuko.flows.MAF(features=n_out, context=n_in, transforms=transforms,
+                                   hidden_features=[hidden] * layers)
+
+    def log_prob(self, s, theta):
+        """log q(theta | s) per row, (B,)."""
+        return self.flow(s).log_prob(theta)
+
+    def nll(self, s, theta):
+        """Mean -log q(theta | s) over the batch."""
+        return -self.log_prob(s, theta).mean()
+
+    def sample(self, s, n: int, generator=None):
+        """``n`` draws of theta from q(theta | s) for every row of ``s``: (B, n, n_out). The base
+        draws (a standard normal) come from ``generator``."""
+        dist = self.flow(s)
+        z = torch.randn((n, len(s), self.n_out), generator=generator, device=s.device, dtype=s.dtype)
+        return dist.transform.inv(z).transpose(0, 1)
+
+
+VMIM_HEADS = ("mdn", "maf")
 
 
 @dataclass
@@ -154,13 +230,21 @@ class NetConfig(ConfigBase):
         pct_start: fraction of the one-cycle schedule spent increasing the learning rate.
         input_scaling: name of the input scaler: ``"robust_asinh"``, ``"zscore"``, ``"identity"``
             or one added with :func:`sbikit.scaling.register_scaler`.
+        input_scaling_kwargs: constructor arguments of the input scaler (for a registered one
+            that needs them); ``asinh_k`` is passed to ``"robust_asinh"`` in any case.
         asinh_k: the ``k`` of ``"robust_asinh"``.
+        vmim_head: the VMIM's density estimator q(theta | s): ``"mdn"`` (a mixture of Gaussians,
+            :class:`MDN`) or ``"maf"`` (a masked autoregressive flow, :class:`MAFHead`).
         mdn_hidden: hidden width of the VMIM's mixture density network.
         mdn_layers: its number of hidden layers; 0 gives a mixture whose weights, means and log
             widths are linear in the summaries.
         components: mixture components of the VMIM's mixture density network.
-        keep_mdn: keep the VMIM's mixture density network after training (with the weights of
-            the best epoch) and save it with the compressor, for
+        mdn_covariance: covariance of its components, ``"diag"`` or ``"full"`` (a Cholesky factor
+            per component, see :class:`MDN`).
+        flow_hidden, flow_layers, flow_transforms: width and number of hidden layers of each
+            autoregressive network, and number of transforms, of the ``"maf"`` head.
+        keep_mdn: keep the VMIM's density head (``vmim_head``, an MDN or a MAF) after training
+            (with the weights of the best epoch) and save it with the compressor, for
             :meth:`VMIMCompressor.mdn_sample` and :meth:`VMIMCompressor.mdn_log_prob`.
         vicreg: weight of the VICReg variance and covariance terms in the VMIM training loss
             (0: off).
@@ -203,12 +287,18 @@ class NetConfig(ConfigBase):
     grad_clip: Optional[float] = 1.0      # None or 0: off
     pct_start: float = 0.1
     input_scaling: str = "robust_asinh"   # a name in sbikit.scaling.SCALERS
+    input_scaling_kwargs: dict = field(default_factory=dict)
     asinh_k: float = 5.0
     # VMIM only
+    vmim_head: str = "mdn"         # mdn | maf
     mdn_hidden: int = 64
     mdn_layers: int = 2            # hidden layers of the MDN; 0: linear in the summaries
     components: int = 6
-    keep_mdn: bool = False         # keep (and save) the MDN after training
+    mdn_covariance: str = "diag"   # diag | full
+    flow_hidden: int = 64          # the "maf" head
+    flow_layers: int = 2
+    flow_transforms: int = 4
+    keep_mdn: bool = False         # keep (and save) the density head after training
     vicreg: float = 0.0            # weight of the VICReg terms (0: off)
     vicreg_var: float = 25.0
     vicreg_cov: float = 1.0
@@ -227,8 +317,10 @@ class NetConfig(ConfigBase):
     network_kwargs: dict = field(default_factory=dict)
 
     _choices = {"optimizer": ("adamw", "adam"), "schedule": ("onecycle", "constant", "plateau"),
-                "data_location": ("device", "host")}
-    _ints = ("batch_size", "epochs", "patience", "mdn_hidden", "components", "eval_batch_size")
+                "data_location": ("device", "host"), "vmim_head": VMIM_HEADS,
+                "mdn_covariance": ("diag", "full")}
+    _ints = ("batch_size", "epochs", "patience", "mdn_hidden", "components", "eval_batch_size", "flow_hidden",
+             "flow_layers", "flow_transforms")
     _ints0 = ("mdn_layers", "plateau_patience", "host_workers")           # integers that may be 0
     _floats = ("dropout", "lr", "weight_decay", "pct_start", "asinh_k", "vicreg", "vicreg_var", "vicreg_cov",
                "val_fraction", "min_delta", "plateau_factor")
@@ -263,9 +355,10 @@ class NetConfig(ConfigBase):
                 setattr(self, key, float(value))
             except (TypeError, ValueError):
                 raise ValueError(f"{name}.{key} must be a number, got {value!r}") from None
-        if not isinstance(self.network_kwargs, Mapping):
-            raise ValueError(f"{name}.network_kwargs must be a dict, got {type(self.network_kwargs).__name__}")
-        self.network_kwargs = dict(self.network_kwargs)
+        for key in ("network_kwargs", "input_scaling_kwargs"):
+            if not isinstance(getattr(self, key), Mapping):
+                raise ValueError(f"{name}.{key} must be a dict, got {type(getattr(self, key)).__name__}")
+            setattr(self, key, dict(getattr(self, key)))
 
     def validate(self) -> None:
         r = self._require
@@ -510,14 +603,16 @@ class NetCompressor(Compressor):
         c, name, dev = self.config, type(self).__name__, self.device
         host = c.data_location == "host"
         kw = {"k": c.asinh_k} if c.input_scaling == "robust_asinh" else {}
-        self.in_scaler = make_scaler(c.input_scaling, **kw)
+        self.in_scaler = make_scaler(c.input_scaling, **{**kw, **c.input_scaling_kwargs})
         if not host:
             self.in_scaler.fit(x)
         elif not isinstance(self.in_scaler, Identity):
             rows = np.arange(len(x))
             if c.host_scaler_rows is not None and c.host_scaler_rows < len(x):
                 rows = np.sort(np.random.default_rng(self.seed).choice(len(x), c.host_scaler_rows, replace=False))
-            self.in_scaler.fit(take_rows(x, rows))
+            # a scaler with lazy_fit = True reads the rows itself (e.g. in chunks); the others get them as an array
+            lazy_fit = getattr(self.in_scaler, "lazy_fit", False)
+            self.in_scaler.fit(LazyRows(x, rows) if lazy_fit else take_rows(x, rows))
         self.t_scaler = ZScore().fit(theta)
         xt, xv = (None, None) if host else (self._scale_in(x).to(dev), self._scale_in(x_val).to(dev))
         tt = to_tensor(np.asarray(self.t_scaler(theta)), dtype=torch.float32, device=dev)
@@ -792,14 +887,15 @@ class MSECompressor(NetCompressor):
 
 @register
 class VMIMCompressor(NetCompressor):
-    """Variational mutual information maximisation (Jeffrey et al. 2021): the net and a diagonal MDN
-    q(theta | s) are trained jointly on -log q. With ``config.vicreg > 0`` VICReg's variance and
+    """Variational mutual information maximisation (Jeffrey et al. 2021): the net and a density head
+    q(theta | s) (``config.vmim_head``) are trained jointly on -log q. With ``config.vicreg > 0`` VICReg's variance and
     covariance terms on the batch summaries are added during training (no invariance term); the
     validation loss stays -log q so trials with different weights remain comparable. Arguments as
     :class:`NetCompressor`; ``n_out`` is free (the number of parameters is a common choice).
 
-    The mixture density network is a neural posterior estimate. It is dropped after training
-    unless ``config.keep_mdn``; :meth:`mdn_sample` and :meth:`mdn_log_prob` then evaluate it.
+    The density head (``config.vmim_head``: an MDN, or a MAF) is a neural posterior estimate.
+    It is dropped after training unless ``config.keep_mdn``; :meth:`mdn_sample` and
+    :meth:`mdn_log_prob` then evaluate it (for either head; the attribute is ``mdn`` for both).
 
     Example:
         >>> vmim = VMIMCompressor(n_out=3, config={"widths": (128, 64), "epochs": 100}, device="cuda")
@@ -808,15 +904,21 @@ class VMIMCompressor(NetCompressor):
     """
     kind = "vmim"
 
+    @staticmethod
+    def _make_head(c, n_out, n_theta):
+        """The density head q(theta | s) of config ``c``."""
+        if c.vmim_head == "maf":
+            return MAFHead(n_out, n_theta, c.flow_hidden, c.flow_transforms, c.flow_layers)
+        return MDN(n_out, n_theta, c.mdn_hidden, c.components, c.mdn_layers, c.mdn_covariance)
+
     def build_heads(self, n_theta):
-        """The mixture density network q(theta | s)."""
-        c = self.config
+        """The density head q(theta | s) (``config.vmim_head``)."""
         self.n_theta = int(n_theta)
-        self.mdn = MDN(self.n_out, n_theta, c.mdn_hidden, c.components, c.mdn_layers).to(self.device)
+        self.mdn = self._make_head(self.config, self.n_out, n_theta).to(self.device)
         return [self.mdn]
 
     def drop_heads(self):
-        """Discard the mixture density network (only the compression network is kept), unless
+        """Discard the density head (only the compression network is kept), unless
         ``config.keep_mdn``."""
         if not self.config.keep_mdn:
             self.__dict__.pop("mdn", None)
@@ -828,14 +930,14 @@ class VMIMCompressor(NetCompressor):
         return fitted
 
     def to(self, device):
-        """Move the network (and a kept mixture density network) to ``device``; returns itself."""
+        """Move the network (and a kept density head) to ``device``; returns itself."""
         super().to(device)
         if getattr(self, "mdn", None) is not None:
             self.mdn.to(self.device)
         return self
 
     def state(self):
-        """As :meth:`NetCompressor.state`, plus the mixture density network if it was kept."""
+        """As :meth:`NetCompressor.state`, plus the density head if it was kept."""
         state = super().state()
         if getattr(self, "mdn", None) is not None:
             state["mdn"] = {k: v.detach().cpu().clone() for k, v in self.mdn.state_dict().items()}
@@ -844,27 +946,27 @@ class VMIMCompressor(NetCompressor):
 
     @classmethod
     def from_state(cls, state, device="cpu"):
-        """As :meth:`NetCompressor.from_state`; a saved mixture density network is restored."""
+        """As :meth:`NetCompressor.from_state`; a saved density head is restored."""
         comp = super().from_state(state, device)
         if state.get("mdn") is not None:
             c = comp.config
             comp.n_theta = int(state["n_theta"])
-            comp.mdn = MDN(comp.n_out, comp.n_theta, c.mdn_hidden, c.components, c.mdn_layers)
+            comp.mdn = cls._make_head(c, comp.n_out, comp.n_theta)
             comp.mdn.load_state_dict(state["mdn"])
             comp.mdn.to(comp.device).eval()
         return comp
 
-    # -- the mixture density network as a posterior estimate
-    def _kept_mdn(self) -> MDN:
+    # -- the density head as a posterior estimate
+    def _kept_mdn(self) -> nn.Module:
         if self.net is None:
             raise self._not_fitted()
         if getattr(self, "mdn", None) is None:
-            raise RuntimeError("the mixture density network was dropped after training; fit with "
+            raise RuntimeError("the density head was dropped after training; fit with "
                                "config={'keep_mdn': True} to keep it")
         return self.mdn
 
     def mdn_log_prob(self, x, theta) -> np.ndarray:
-        """log q(theta | x), the density of the mixture density network in parameter units.
+        """log q(theta | x), the density of the density head (MDN or MAF) in parameter units.
 
         Args:
             x: (N, D) data vectors, or one (D,) vector for all rows of ``theta``.
@@ -874,7 +976,7 @@ class VMIMCompressor(NetCompressor):
             (N,) float64 array.
 
         Raises:
-            RuntimeError: if the mixture density network was not kept (``config.keep_mdn``).
+            RuntimeError: if the density head was not kept (``config.keep_mdn``).
             ValueError: for shapes that do not fit together.
         """
         mdn = self._kept_mdn()
@@ -895,7 +997,7 @@ class VMIMCompressor(NetCompressor):
 
     def mdn_sample(self, x, n_samples: int = 2000, prior=None, seed: Optional[int] = None, *,
                    max_draws: Optional[int] = None, return_acceptance: bool = False):
-        """Draws from q(theta | x), the posterior estimate of the mixture density network.
+        """Draws from q(theta | x), the posterior estimate of the density head (MDN or MAF).
 
         The network is trained on the parameter distribution of the simulations, so this is the
         posterior under that distribution as a prior. With ``prior``, draws outside its support
@@ -915,7 +1017,7 @@ class VMIMCompressor(NetCompressor):
             data vector), and with ``return_acceptance`` the (N,) acceptance fractions.
 
         Raises:
-            RuntimeError: if the mixture density network was not kept (``config.keep_mdn``).
+            RuntimeError: if the density head was not kept (``config.keep_mdn``).
             ValueError: if ``prior`` has another number of parameters.
         """
         mdn = self._kept_mdn()

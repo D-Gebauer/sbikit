@@ -167,3 +167,133 @@ def test_mdn_sample_recovers_the_posterior(linear_model, device):
     assert np.isnan(out).all() and (frac == 0).all()
     with pytest.raises(ValueError):
         comp.mdn_sample(x[2700:2703], 5, sk.Prior([0.0], [1.0]))
+
+
+# ------------------------------------------------------------------ the MAF head
+def test_maf_head_trains_samples_and_saves(tmp_path, linear_model, device):
+    x, theta = _data(linear_model, n=3000, seed=4)
+    cfg = {"epochs": 40, "keep_mdn": True, "vmim_head": "maf", "flow_hidden": 32, "flow_transforms": 3}
+    comp = VMIMCompressor(2, cfg, device, seed=0)
+    comp.fit(x[:2700], theta[:2700], x[2700:], theta[2700:])
+    assert type(comp.mdn).__name__ == "MAFHead" and len(comp.mdn.flow.transform.transforms) == 3
+    lp = comp.mdn_log_prob(x[2700:], theta[2700:])
+    scaled_nll = -(lp - np.asarray(comp.t_scaler.log_det(theta[2700:]))).mean()
+    assert scaled_nll == pytest.approx(comp.best_val_loss, rel=1e-4, abs=1e-4)     # the head of the best epoch
+    truth = theta[2700:2760]
+    samples = comp.mdn_sample(x[2700:2760], 500, seed=1)
+    assert samples.shape == (60, 500, 2) and np.array_equal(samples, comp.mdn_sample(x[2700:2760], 500, seed=1))
+    assert np.abs(samples.mean(1) - truth).max() < 0.15
+    prior = sk.Prior([-1.0, -1.0], [1.0, 1.0])
+    inside = comp.mdn_sample(x[2700:2710], 100, prior, seed=1)
+    assert np.isfinite(inside).all() and (np.abs(inside) <= 1).all()
+
+    sk.save(comp, tmp_path / "vmim_maf.pt")
+    loaded = sk.load(tmp_path / "vmim_maf.pt", device)
+    np.testing.assert_allclose(loaded.mdn_log_prob(x[2700:], theta[2700:]), lp, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(loaded.mdn_sample(x[2700:2760], 500, seed=1), samples, rtol=1e-5, atol=1e-5)
+
+
+def test_maf_head_sample_matches_log_prob():
+    from sbikit.compress import MAFHead
+    torch.manual_seed(0)
+    head = MAFHead(3, 2, hidden=16, transforms=2)
+    s = torch.randn(4, 3)
+    draws = head.sample(s, 7, generator=torch.Generator().manual_seed(0))
+    assert draws.shape == (4, 7, 2)
+    # each draw is the inverse transform of its base draw, so its log q is base log density - log |J|
+    z = torch.randn((7, 4, 2), generator=torch.Generator().manual_seed(0))
+    base = torch.distributions.Normal(0.0, 1.0).log_prob(z).sum(-1)
+    _, ladj = head.flow(s).transform.call_and_ladj(draws.transpose(0, 1))
+    lp = torch.stack([head.log_prob(s, draws[:, k]) for k in range(7)])
+    assert torch.allclose(lp, base + ladj, atol=1e-4)
+    with pytest.raises(ValueError, match="vmim_head"):
+        VMIMCompressor(2, {"vmim_head": "nsf"})
+
+
+def test_input_scaling_kwargs_and_lazy_fit(tmp_path, linear_model):
+    from sbikit.scaling import ZScore, register_scaler
+
+    class Shifted(ZScore):
+        """A z-score shifted by `offset`, fitted from a lazy view in chunks."""
+        kind = "test_shifted"
+        lazy_fit = True
+        seen = []
+
+        def __init__(self, mean=None, std=None, ddof=0, offset=0.0):
+            super().__init__(mean, std, ddof)
+            self.offset = offset
+
+        def fit(self, x):
+            Shifted.seen.append(type(x).__name__)
+            super().fit(np.concatenate([x[a:a + 100] for a in range(0, len(x), 100)]))
+            self.mean = self.mean + self.offset
+            return self
+
+        def state(self):
+            return {**super().state(), "kind": self.kind, "offset": self.offset}
+
+    register_scaler(Shifted, overwrite=True)
+    x, theta = _data(linear_model, n=500)
+    np.save(tmp_path / "x.npy", x)
+    mm = np.load(tmp_path / "x.npy", mmap_mode="r")
+    cfg = {"epochs": 2, "input_scaling": "test_shifted", "input_scaling_kwargs": {"offset": 0.5},
+           "data_location": "host", "host_scaler_rows": None}
+    comp = VMIMCompressor(2, cfg, "cpu", seed=0)
+    comp.fit(LazyRows(mm, np.arange(400)), theta[:400], LazyRows(mm, np.arange(400, 500)), theta[400:])
+    assert Shifted.seen == ["LazyRows"]
+    np.testing.assert_allclose(np.asarray(comp.in_scaler.mean), x[:400].astype(np.float64).mean(0) + 0.5,
+                               rtol=1e-6)
+    sk.save(comp, tmp_path / "c.pt")
+    loaded = sk.load(tmp_path / "c.pt")
+    assert loaded.in_scaler.offset == 0.5 and np.allclose(loaded(x[:5]), comp(x[:5]))
+
+
+# ------------------------------------------------------------------ full-covariance MDN
+def test_full_covariance_mdn_density_and_samples():
+    torch.manual_seed(0)
+    mdn = MDN(4, 3, hidden=8, components=2, layers=1, covariance="full").double()
+    with torch.no_grad():                                  # leave the zero start: correlated components
+        mdn.offdiag.weight.normal_(0, 0.5)
+        mdn.offdiag.bias.normal_(0, 0.5)
+    s, t = torch.randn(5, 4, dtype=torch.float64), torch.randn(5, 3, dtype=torch.float64)
+    log_w, means, _ = mdn.mixture(s)
+    L = mdn.scale_tril(s)
+    assert torch.equal(L, torch.tril(L)) and (L[:, :, 1, 0] != 0).all()
+    ref = torch.logsumexp(log_w + torch.distributions.MultivariateNormal(means, scale_tril=L).log_prob(t[:, None]), 1)
+    assert torch.allclose(mdn.log_prob(s, t), ref, atol=1e-10)
+    one = MDN(4, 3, hidden=8, components=1, layers=1, covariance="full").double()
+    with torch.no_grad():
+        one.offdiag.bias.copy_(torch.tensor([0.8, -0.3, 0.5]))
+    draws = one.sample(s[:1], 1_000_000, generator=torch.Generator().manual_seed(2))[0]
+    Lone = one.scale_tril(s[:1])[0, 0]
+    assert torch.allclose(torch.cov(draws.T), Lone @ Lone.T, atol=0.02)
+    assert torch.allclose(draws.mean(0), one.mixture(s[:1])[1][0, 0], atol=0.01)
+
+    diag = MDN(4, 3, hidden=8, components=2, layers=1).double()
+    fresh = MDN(4, 3, hidden=8, components=2, layers=1, covariance="full").double()
+    fresh.load_state_dict({**diag.state_dict(), **{k: v for k, v in fresh.state_dict().items() if "offdiag" in k}})
+    assert torch.allclose(fresh.log_prob(s, t), diag.log_prob(s, t), atol=1e-12)       # zero start = diagonal
+    with pytest.raises(ValueError, match="covariance"):
+        MDN(4, 3, covariance="dense")
+
+
+def test_vmim_with_full_covariance_learns_the_correlation(tmp_path, device):
+    rng = np.random.default_rng(0)
+    theta = rng.uniform(-1, 1, size=(3000, 2))
+    # the data only measure theta_0 + theta_1 well: posteriors strongly anticorrelated
+    x = np.stack([theta.sum(1) + 0.02 * rng.normal(size=3000), theta[:, 0] - theta[:, 1] + 0.6 * rng.normal(size=3000),
+                  rng.normal(size=3000)], 1).astype(np.float32)
+    nll = {}
+    for cov in ("diag", "full"):
+        comp = VMIMCompressor(2, {"epochs": 60, "keep_mdn": True, "components": 1, "mdn_covariance": cov}, device,
+                              seed=0)
+        nll[cov] = comp.fit(x[:2700], theta[:2700], x[2700:], theta[2700:])
+    assert nll["full"] < nll["diag"] - 0.3
+    draws = comp.mdn_sample(x[2700:2720], 2000, seed=0)
+    r = np.array([np.corrcoef(d.T)[0, 1] for d in draws])
+    assert (r < -0.7).all()
+    sk.save(comp, tmp_path / "full.pt")
+    loaded = sk.load(tmp_path / "full.pt", device)
+    assert loaded.mdn.covariance == "full"
+    np.testing.assert_allclose(loaded.mdn_log_prob(x[2700:], theta[2700:]), comp.mdn_log_prob(x[2700:], theta[2700:]),
+                               rtol=1e-5, atol=1e-5)

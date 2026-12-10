@@ -18,7 +18,7 @@ from .base import NETWORKS, REGISTRY, Compressor, compressor_from_state, registe
 from .hierarchical import HierarchicalVMIM
 from .imnn import IMNN, IMNNConfig
 from .moped import MOPED, hartlap_factor, moped_vectors, moped_vectors_pivoted
-from .nets import MDN, MSECompressor, Net, NetConfig, VMIMCompressor
+from .nets import MDN, MAFHead, MSECompressor, Net, NetConfig, VMIMCompressor
 
 __all__ = ["Compressor", "REGISTRY", "register", "compressor_from_state", "NETWORKS", "register_network", "MOPED", "moped_vectors", "moped_vectors_pivoted", "hartlap_factor",
-           "MSECompressor", "VMIMCompressor", "NetConfig", "Net", "MDN", "HierarchicalVMIM", "IMNN", "IMNNConfig"]
+           "MSECompressor", "VMIMCompressor", "NetConfig", "Net", "MDN", "MAFHead", "HierarchicalVMIM", "IMNN", "IMNNConfig"]

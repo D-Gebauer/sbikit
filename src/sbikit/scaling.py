@@ -13,6 +13,9 @@ that returns ``{"kind": kind, **constructor_arguments}``; then :func:`register_s
 ``log_det`` method is optional (without it the Jacobian is taken to be constant and left out). It can
 then be selected by name wherever a scaler name is accepted (e.g. ``NetConfig.input_scaling``) and
 is restored when a checkpoint is loaded.
+A scaler with the class attribute ``lazy_fit = True`` gets, from a network compressor trained with
+``data_location="host"``, the training rows as a lazy view (:class:`sbikit.lazy.LazyRows`) instead of
+an array, so that it can read them in chunks; the others get them read into memory.
 """
 from __future__ import annotations
 

@@ -17,6 +17,15 @@
 - `NetConfig(schedule="plateau", plateau_factor=, plateau_patience=)`; the training callback also gets `"lr"`.
 - VMIM mixture density network: `mdn_layers` (0: linear in the summaries), `keep_mdn=True` keeps and saves it with
   the weights of the best epoch; `VMIMCompressor.mdn_sample`, `mdn_log_prob`; `MDN.mixture`, `log_prob`, `sample`.
+- `NetConfig(vmim_head="maf")`: a masked autoregressive flow (zuko, `MAFHead`; `flow_hidden`, `flow_layers`,
+  `flow_transforms`) as the VMIM's density head instead of the MDN; kept, saved, sampled and evaluated like it
+  (`keep_mdn`, `mdn_sample`, `mdn_log_prob`).
+- `NetConfig(mdn_covariance="full")` / `MDN(covariance="full")`: mixture components with full covariance matrices
+  (a Cholesky factor per component, its off-diagonal layer starting at zero); `MDN.scale_tril`. The diagonal
+  default gives bit-identical results to before.
+- `NetConfig(input_scaling_kwargs={...})`: constructor arguments of a registered input scaler. A scaler class with
+  `lazy_fit = True` is fitted from a lazy view of the training rows with `data_location="host"` (to read them in
+  chunks) instead of an in-memory copy.
 
 ## 0.2.0
 

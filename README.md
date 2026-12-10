@@ -171,9 +171,12 @@ imnn.fit()
   (`host_workers` threads read ahead), for sets that do not fit on the GPU or in memory. Calling a compressor on a
   lazy array reads `eval_batch_size` rows at a time.
 - The VMIM's mixture density network has `mdn_layers` hidden layers of width `mdn_hidden` (`mdn_layers=0`: linear
-  in the summaries) and `components` Gaussians. With `keep_mdn=True` it is kept and saved as a neural posterior
+  in the summaries) and `components` Gaussians, diagonal or, with `mdn_covariance="full"`, with full covariance
+  matrices. With `keep_mdn=True` it is kept and saved as a neural posterior
   estimate: `vmim.mdn_sample(x, n_samples, prior=)` draws from q(θ | x), optionally restricted to the support of
   a prior, and `vmim.mdn_log_prob(x, theta)` is its density.
+  `vmim_head="maf"` replaces the mixture by a masked autoregressive flow (`flow_transforms` transforms, each with
+  `flow_layers` hidden layers of width `flow_hidden`); `keep_mdn`, `mdn_sample` and `mdn_log_prob` work the same.
 - `MSECompressor.predict(x)` returns the parameter estimates in parameter units.
 - If many training simulations share exactly one value of a parameter, `fit(..., atoms=[(column, value,
   half_width)])` spreads those labels over `value ± half_width`, so that the VMIM density cannot fit a spike there.
