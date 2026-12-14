@@ -16,7 +16,7 @@ The pieces of a neural-likelihood analysis, each usable on its own:
 
 The most used classes and functions are re-exported here (``import sbikit as sk``).
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import sys as _sys
 import types as _types

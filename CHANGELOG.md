@@ -1,9 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Checkpoints written by 0.2.0 load unchanged; results for a given seed are unchanged.
 
 ### Added
 
+- `sbikit.compress.MomentNetwork` (Jeffrey & Wandelt 2020): a mean network and a separate variance network
+  trained on its squared residuals; summaries `[mu, log v]`, `predict`, `predict_std`, `scaled_inputs`; tunable
+  with `tune_compressor` (the validation loss is `log MSE_mean + log MSE_var`).
+- `NetCompressor.make_target_scaler()`: the scaler of the training targets as a subclass hook (default `ZScore`).
 - `sk.find_map`: the maximum of every posterior, batched over targets, from the best of the given start points.
 - `sbikit.gof`: `likelihood_chi2` (distance of summaries from the learned likelihood), `predictive_statistic`
   (posterior predictive tests of goodness of fit and consistency, on all or some summaries) and

@@ -8,6 +8,7 @@ class                       method                                              
 :class:`MSECompressor`      network regressing the parameters (posterior mean)         (x, theta)
 :class:`VMIMCompressor`     network maximising the mutual information with theta       (x, theta)
 :class:`HierarchicalVMIM`   VMIM stages over blocks of the data vector                 (x, theta)
+:class:`MomentNetwork`      networks for the posterior mean and variance               (x, theta)
 ==========================  =========================================================  ==============
 
 All share the :class:`Compressor` interface: ``fit(...)`` returns a validation loss, calling the
@@ -17,8 +18,9 @@ compressor maps data vectors to summaries, and ``state()`` / :func:`compressor_f
 from .base import NETWORKS, REGISTRY, Compressor, compressor_from_state, register, register_network
 from .hierarchical import HierarchicalVMIM
 from .imnn import IMNN, IMNNConfig
+from .moment import MomentNetwork
 from .moped import MOPED, hartlap_factor, moped_vectors, moped_vectors_pivoted
 from .nets import MDN, MAFHead, MSECompressor, Net, NetConfig, VMIMCompressor
 
 __all__ = ["Compressor", "REGISTRY", "register", "compressor_from_state", "NETWORKS", "register_network", "MOPED", "moped_vectors", "moped_vectors_pivoted", "hartlap_factor",
-           "MSECompressor", "VMIMCompressor", "NetConfig", "Net", "MDN", "MAFHead", "HierarchicalVMIM", "IMNN", "IMNNConfig"]
+           "MSECompressor", "VMIMCompressor", "NetConfig", "Net", "MDN", "MAFHead", "HierarchicalVMIM", "IMNN", "IMNNConfig", "MomentNetwork"]

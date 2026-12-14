@@ -478,6 +478,12 @@ class NetCompressor(Compressor):
         """Discard the extra modules after training."""
         pass
 
+    def make_target_scaler(self):
+        """The (unfitted) scaler of the training targets; the network is trained on the scaled
+        targets. Default :class:`~sbikit.scaling.ZScore`; a subclass whose targets must keep their
+        units (e.g. positive variances) returns :class:`~sbikit.scaling.Identity`."""
+        return ZScore()
+
     def loss(self, s, t):
         """Training loss (a scalar tensor) of one minibatch.
 
@@ -613,7 +619,7 @@ class NetCompressor(Compressor):
             # a scaler with lazy_fit = True reads the rows itself (e.g. in chunks); the others get them as an array
             lazy_fit = getattr(self.in_scaler, "lazy_fit", False)
             self.in_scaler.fit(LazyRows(x, rows) if lazy_fit else take_rows(x, rows))
-        self.t_scaler = ZScore().fit(theta)
+        self.t_scaler = self.make_target_scaler().fit(theta)
         xt, xv = (None, None) if host else (self._scale_in(x).to(dev), self._scale_in(x_val).to(dev))
         tt = to_tensor(np.asarray(self.t_scaler(theta)), dtype=torch.float32, device=dev)
         tv = to_tensor(np.asarray(self.t_scaler(theta_val)), dtype=torch.float32, device=dev)

@@ -4,7 +4,7 @@ Simulation-based inference for cosmology with neural likelihood estimation: comp
 likelihood of the summaries with a normalising flow, sample posteriors with a batched ensemble MCMC, and test
 their calibration.
 
-- **Compression**: MOPED, MSE regression, VMIM, hierarchical VMIM, IMNN.
+- **Compression**: MOPED, MSE regression, moment networks, VMIM, hierarchical VMIM, IMNN.
 - **Likelihood**: zuko flows built with `sbi` (MAF, NSF, ...), ensembles of flows.
 - **Sampling**: all observations or test simulations in one batched `torchemcee` ensemble on CPU or GPU, stopped
   by convergence checks.
@@ -142,6 +142,7 @@ calling the object compresses.
 | `MOPED(fiducial, params=, hartlap=True, pivot_scale=, cov=)` | linear compression, one summary per parameter | `FiducialSet` |
 | `IMNN(fiducial, config, validation=)` | network maximising the Fisher information at the fiducial point | `FiducialSet` with derivative simulations |
 | `MSECompressor(n_out, config)` | network regressing the parameters | `(x, theta)` |
+| `MomentNetwork(n_out, config)` | networks for the posterior mean and the posterior variance; summaries `[mu, log v]` | `(x, theta)` |
 | `VMIMCompressor(n_out, config)` | network maximising the mutual information with the parameters | `(x, theta)` |
 | `HierarchicalVMIM(blocks, anchor, orders, n_out)` | VMIM stages over blocks of the data vector, each conditioned on the earlier ones | `(x, theta)` |
 
@@ -178,6 +179,11 @@ imnn.fit()
   `vmim_head="maf"` replaces the mixture by a masked autoregressive flow (`flow_transforms` transforms, each with
   `flow_layers` hidden layers of width `flow_hidden`); `keep_mdn`, `mdn_sample` and `mdn_log_prob` work the same.
 - `MSECompressor.predict(x)` returns the parameter estimates in parameter units.
+- `MomentNetwork` (Jeffrey & Wandelt 2020) trains a mean network on the parameters, then a separate variance
+  network on the squared residuals of the frozen mean network; `n_out` is twice the number of parameters. Both
+  use the same `NetConfig`. `fit` returns `log MSE_mean + log MSE_var` on the validation set (what a search
+  minimises); `predict(x)` and `predict_std(x)` give the posterior mean and standard deviation in parameter
+  units, `mean_net`, `var_net` and `scaled_inputs(x)` the networks and their inputs (e.g. for attributions).
 - If many training simulations share exactly one value of a parameter, `fit(..., atoms=[(column, value,
   half_width)])` spreads those labels over `value ± half_width`, so that the VMIM density cannot fit a spike there.
 - `HierarchicalVMIM(configs={"default": {...}, "anchor": {...}, "final": {...}, "<block>": {...}})` sets a
@@ -442,6 +448,7 @@ python -m pytest -m "not slow"      # skip the longest tests
 
 - Heavens, Jimenez & Lahav (2000), *Massive lossless data compression and multiple parameter estimation from galaxy spectra* (MOPED)
 - Charnock, Lavaux & Wandelt (2018), *Automatic physical inference with information maximizing neural networks*; Makinen et al. (2021), *Lossless, scalable implicit likelihood inference for cosmological fields* (IMNN)
+- Jeffrey & Wandelt (2020), *Solving high-dimensional parameter inference: marginal posterior densities & Moment Networks* (moment networks)
 - Jeffrey, Alsing & Lanusse (2021), *Likelihood-free inference with neural compression of DES SV weak lensing map statistics* (VMIM); Williamson et al. (2026) (hierarchical VMIM)
 - Bardes, Ponce & LeCun (2022), *VICReg: Variance-invariance-covariance regularization for self-supervised learning*
 - Papamakarios et al. (2019), *Sequential neural likelihood*; Alsing et al. (2019), *Fast likelihood-free cosmology with neural density estimators and active learning* (neural likelihood estimation)
