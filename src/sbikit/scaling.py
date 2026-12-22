@@ -109,7 +109,7 @@ class ZScore:
         return z * _like(self.std, z) + _like(self.mean, z)
 
     def log_det(self, x):
-        """log |det d scaled / d x| = -sum(log std), the same for every row; shape ``x.shape[:-1]``."""
+        """``log |det d scaled / d x| = -sum(log std)``, the same for every row; shape ``x.shape[:-1]``."""
         x = _float(x)
         const = -torch.log(self.std).sum()
         if isinstance(x, torch.Tensor):
@@ -165,7 +165,7 @@ class RobustAsinh:
         return z * _like(self.scale, y) + _like(self.median, y)
 
     def log_det(self, x):
-        """log |det d scaled / d x| at the rows of ``x``; shape ``x.shape[:-1]``."""
+        """``log |det d scaled / d x|`` at the rows of ``x``; shape ``x.shape[:-1]``."""
         x = _float(x)
         scale = _like(self.scale, x)
         z = (x - _like(self.median, x)) / scale

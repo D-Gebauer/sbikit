@@ -80,9 +80,10 @@ class MomentNetwork(Compressor):
             (not saveable, see :class:`~sbikit.compress.NetCompressor`).
 
     Attributes:
-        mean, var: the two stages (:class:`~sbikit.compress.NetCompressor` subclasses); their
-            ``net`` is the trained network, ``in_scaler`` its input scaling (fitted on the same
-            training data vectors, hence the same for both), ``history`` the validation losses.
+        mean: the mean stage (a :class:`~sbikit.compress.NetCompressor` subclass); its ``net`` is
+            the trained network, ``in_scaler`` its input scaling (fitted on the same training data
+            vectors, hence the same for both stages), ``history`` the validation losses.
+        var: the variance stage, with the same attributes.
         val_losses: the best validation MSE of each stage, ``{"mean": ..., "var": ...}``.
         best_val_loss: ``log(val_losses["mean"]) + log(val_losses["var"])``, what :meth:`fit`
             returns.

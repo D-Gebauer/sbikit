@@ -1,7 +1,7 @@
 """Information maximising neural networks (Charnock, Lavaux & Wandelt 2018; Makinen et al. 2021).
 
 Follows the authors' reference implementation, ``imnn`` 0.3.2 (``NumericalGradientIMNN``, seed-matched
-finite-difference derivatives), not the 2018 paper's original loss (-|F|^2/2 with a |C| penalty), which the
+finite-difference derivatives), not the 2018 paper's original loss (``-|F|^2/2`` with a ``|C|`` penalty), which the
 authors replaced. Conventions taken from imnn 0.3.2 (``_imnn.py``, ``numerical_gradient_imnn.py``):
 
 - summaries x = f(d); mu = mean over fiducial sims; C = sample covariance (n_s - 1); dmu/dtheta =
@@ -286,8 +286,11 @@ class IMNN(Compressor):
             ``config.network``.
 
     Attributes:
-        fisher, cov, dmu, mu: Fisher matrix, covariance, mean derivatives and mean of the network
-            summaries after :meth:`fit` (from the validation set if given).
+        fisher: Fisher matrix of the network summaries after :meth:`fit` (from the validation set
+            if given).
+        cov: covariance of the network summaries, as ``fisher``.
+        dmu: mean derivatives of the network summaries, as ``fisher``.
+        mu: mean of the network summaries, as ``fisher``.
         history: per iteration, a dict with ``loss``, ``logdetF``, ``Lambda2``, ``r`` and, with a
             validation set, ``val_logdetF`` and ``val_Lambda2`` (NaN in an iteration whose validation
             covariance was singular).

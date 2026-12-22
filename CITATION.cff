@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use sbikit in a publication, please cite it as below, and the papers behind the methods you used (see the References section of the README)."
+type: software
+title: "sbikit: simulation-based inference for cosmology"
+abstract: "Simulation-based inference for cosmology: compression (MOPED, MSE, moment networks, VMIM, hierarchical VMIM, IMNN), neural likelihood estimation, batched GPU ensemble MCMC, TARP and figure-of-merit metrics, Optuna hyperparameter searches."
+authors:
+  - family-names: Gebauer
+    given-names: David
+    affiliation: "Bielefeld University"
+version: 0.3.0
+repository-code: "https://github.com/D-Gebauer/sbikit"
+url: "https://sbikit.readthedocs.io"
+license: MIT
+keywords:
+  - simulation-based inference
+  - cosmology
+  - neural likelihood estimation
+  - normalising flows
+  - MCMC
+  - data compression

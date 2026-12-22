@@ -3,7 +3,7 @@
 The pieces of a neural-likelihood analysis, each usable on its own:
 
 - :mod:`sbikit.data`: containers for simulations, fiducial/derivative sets and splits;
-- :mod:`sbikit.compress`: MOPED, MSE, VMIM, hierarchical VMIM and IMNN compression;
+- :mod:`sbikit.compress`: MOPED, MSE, moment-network, VMIM, hierarchical VMIM and IMNN compression;
 - :mod:`sbikit.nle`: neural likelihood estimation with normalising flows, and ensembles;
 - :mod:`sbikit.priors`: box priors with density terms and support constraints;
 - :mod:`sbikit.sampling`: batched, convergence-checked ensemble MCMC on CPU or GPU, posterior maxima;

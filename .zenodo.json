@@ -1,0 +1,27 @@
+{
+  "title": "sbikit: simulation-based inference for cosmology",
+  "upload_type": "software",
+  "description": "Simulation-based inference for cosmology: compression (MOPED, MSE, moment networks, VMIM, hierarchical VMIM, IMNN), neural likelihood estimation, batched GPU ensemble MCMC, TARP and figure-of-merit metrics, Optuna hyperparameter searches. Documentation: https://sbikit.readthedocs.io",
+  "creators": [
+    {
+      "name": "Gebauer, David",
+      "affiliation": "Bielefeld University"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "simulation-based inference",
+    "cosmology",
+    "neural likelihood estimation",
+    "normalising flows",
+    "MCMC",
+    "data compression"
+  ],
+  "related_identifiers": [
+    {
+      "relation": "isDocumentedBy",
+      "identifier": "https://sbikit.readthedocs.io",
+      "scheme": "url"
+    }
+  ]
+}

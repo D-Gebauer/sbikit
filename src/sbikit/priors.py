@@ -576,8 +576,10 @@ class Prior:
     Attributes:
         ndim: number of parameters P.
         names: list of the parameter names, or None.
-        low, high: (P,) float32 tensors.
-        terms, constraints: lists, with ``dims`` as column indices.
+        low: (P,) float32 tensor.
+        high: (P,) float32 tensor.
+        terms: list, with ``dims`` as column indices.
+        constraints: list, with ``dims`` as column indices.
 
     Raises:
         ValueError: for bounds of the wrong shape or order, NaN bounds, infinite bounds on a

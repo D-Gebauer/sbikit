@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ matrix.python-version }}
+        cache: 'pip'
+
+    - name: Install dependencies
+      # The CPU-only build of PyTorch first: the default wheel brings the
+      # CUDA libraries, which the runners cannot use.
+      run: |
+        pip install --upgrade pip
+        pip install torch --index-url https://download.pytorch.org/whl/cpu
+        pip install -e ".[test]"
+        # For the test that compares the TARP coverage with the tarp package
+        # (skipped without it). The release on PyPI, 0.1.1, fails that test.
+        pip install git+https://github.com/Ciela-Institute/tarp
+
+    - name: Run tests
+      run: pytest
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        cache: 'pip'
+
+    - name: Install the package with the docs extras
+      run: |
+        pip install --upgrade pip
+        pip install torch --index-url https://download.pytorch.org/whl/cpu
+        pip install -e ".[docs]"
+
+    - name: Build the documentation (warnings are errors)
+      run: sphinx-build -W --keep-going -b html docs docs/_build/html

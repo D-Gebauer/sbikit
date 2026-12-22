@@ -1,6 +1,8 @@
 """Hierarchical VMIM (Williamson et al. 2026), for any partition of the data vector into blocks
 (fields, tomographic bins, statistics, ...).
 
+::
+
     anchor  : VMIM on the anchor blocks                                   -> n_anchor summaries
     blocks  : for each block in the repeat's order, VMIM on [block data, anchor and earlier
               block summaries]                                            -> n_block each
@@ -62,7 +64,8 @@ class HierarchicalVMIM(Compressor):
         stages: (repeat, stage name, :class:`VMIMCompressor`) in training order.
         final: the final VMIM (None before :meth:`fit`).
         val_losses: validation loss per stage (``"r<repeat>/<name>"``) and ``"final"``.
-        configs, default_config: the stage configs.
+        configs: the stage configs.
+        default_config: the config of every stage without an entry in ``configs``.
 
     Raises:
         ValueError: for blocks that are not integer indices, unknown or reserved block names, an

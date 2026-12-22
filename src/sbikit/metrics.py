@@ -277,9 +277,9 @@ def tarp_scalars(f: np.ndarray, n_bootstrap: int = 200, tol_min: float = 0.02, s
       diagonal, > 0 above it. Despite its name it does not measure a shift of the posterior means:
       shifted posteriors mostly show up as a negative ``confidence``, with a ``bias`` of either
       sign. Use the z-scores of the posterior means (``z_mean`` in :func:`evaluate`) for that;
-    - confidence = 4 int sign(alpha - 1/2) (ECP - alpha) = 1 - 4 E|f - 1/2|: < 0 means an
+    - confidence = 4 int sign(alpha - 1/2) (ECP - alpha) = ``1 - 4 E|f - 1/2|``: < 0 means an
       overconfident S-shape (posteriors too narrow, or off-centre), > 0 underconfident (too wide);
-    - max_dev = max |ECP(alpha) - alpha| on a grid of 201 alpha values, where ECP(alpha) is the
+    - max_dev = ``max |ECP(alpha) - alpha|`` on a grid of 201 alpha values, where ECP(alpha) is the
       fraction of f below alpha (ties count half), averaged over the reference draws. For
       calibrated posteriors it is of order 1 / sqrt(n_sims).
 

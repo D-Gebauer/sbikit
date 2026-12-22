@@ -161,8 +161,9 @@ class TrainConfig(ConfigBase):
         stop_after_epochs: early-stopping patience, in epochs without improvement.
         min_delta: improvement of the validation loss that resets the patience (and the patience of
             the plateau scheduler).
-        sched_factor, sched_patience: with ``scheduler="plateau"`` the learning rate is multiplied by
+        sched_factor: with ``scheduler="plateau"`` the learning rate is multiplied by
             ``sched_factor`` after ``sched_patience`` epochs without improvement.
+        sched_patience: see ``sched_factor``.
         grad_clip: maximum gradient norm (None or 0: no clipping).
         weight_decay: weight decay of the optimizer.
         optimizer: ``"adam"`` or ``"adamw"``.
@@ -372,11 +373,17 @@ class NLE(_Likelihood):
             estimator by an instance (trained in place, not saveable).
         flow_config: the :class:`FlowConfig`; None for a builder function or an instance.
         train_config: the :class:`TrainConfig` of the last :meth:`fit`; None before.
-        s_scaler, t_scaler: the scalers (fitted by :meth:`fit`).
-        history, train_history: validation and training loss per epoch of the last :meth:`fit`.
-        best_val_loss, epochs: its best validation loss and number of epochs; None before (and for
-            checkpoints that did not store them).
-        n_x, n_theta, device, seed: as given or inferred.
+        s_scaler: the scaler of the summaries (fitted by :meth:`fit`).
+        t_scaler: the scaler of the parameters (fitted by :meth:`fit`).
+        history: validation loss per epoch of the last :meth:`fit`.
+        train_history: training loss per epoch of the last :meth:`fit`.
+        best_val_loss: its best validation loss; None before (and for checkpoints that did not
+            store it).
+        epochs: its number of epochs; None before (and for checkpoints that did not store it).
+        n_x: as given or inferred.
+        n_theta: as given or inferred.
+        device: as given or inferred.
+        seed: as given or inferred.
         fitted: whether the model can be evaluated.
 
     Example:

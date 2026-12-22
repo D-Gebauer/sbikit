@@ -15,7 +15,7 @@ their calibration.
 - **Utilities**: priors with density terms and constraints, parameter transforms, blinding, checkpoints, run
   records.
 
-Changes between versions are listed in [CHANGELOG.md](CHANGELOG.md).
+Changes between versions are listed in [CHANGELOG.md](https://github.com/D-Gebauer/sbikit/blob/main/CHANGELOG.md).
 
 ## Installation
 
@@ -33,15 +33,19 @@ cd sbikit
 pip install -e ".[test,examples]"
 ```
 
+One test compares the TARP coverage with the [`tarp`](https://github.com/Ciela-Institute/tarp) package and is
+skipped without it: `pip install git+https://github.com/Ciela-Institute/tarp` (the release on PyPI, 0.1.1, fails
+that test).
+
 For a particular PyTorch build (CPU-only, a specific CUDA version), install `torch` first.
 
 Dependencies: `numpy >= 2.0`, `sbi 0.27`, `zuko 1.6`, `optuna >= 4.0` and
-[`torchemcee`](https://github.com/D-Gebauer/torchemcee) `>= 0.1.1` (install from GitHub). The `sbi` and `zuko`
+[`torchemcee`](https://github.com/D-Gebauer/torchemcee) `>= 0.2.0` (install from GitHub). The `sbi` and `zuko`
 versions are pinned because saved flows depend on their layer names.
 
 ## Quick start
 
-[`examples/quickstart.ipynb`](examples/quickstart.ipynb) runs the whole chain on a toy problem, with plots.
+[`examples/quickstart.ipynb`](https://github.com/D-Gebauer/sbikit/blob/main/examples/quickstart.ipynb) runs the whole chain on a toy problem, with plots.
 
 With every setting at its default:
 
@@ -439,7 +443,7 @@ torchemcee `Move` in `MCMCConfig(moves=...)`. Only saving them needs the registe
 ## Tests
 
 ```bash
-python -m pytest                    # 325 tests on the CPU
+python -m pytest                    # 342 tests on the CPU
 python -m pytest --device cuda      # on the GPU
 python -m pytest -m "not slow"      # skip the longest tests
 ```
@@ -455,11 +459,11 @@ python -m pytest -m "not slow"      # skip the longest tests
 - Papamakarios, Pavlakou & Murray (2017), *Masked autoregressive flow for density estimation*; Durkan et al. (2019), *Neural spline flows*
 - Foreman-Mackey et al. (2013), *emcee: The MCMC hammer*; ter Braak & Vrugt (2008), *Differential Evolution Markov Chain with snooker updater and fewer chains*
 - Lemos et al. (2023), *Sampling-based accuracy testing of posterior estimators for general inference* (TARP)
-- Doux et al. (2021), *Dark Energy Survey internal consistency tests of the joint cosmological probe analysis with posterior predictive distributions*
+- Doux et al. (2021), *Dark Energy Survey internal consistency tests of the joint cosmological probes analysis with posterior predictive distributions*
 - Hartlap, Simon & Schneider (2007), *Why your model parameter confidences might be too optimistic*
 - Akiba et al. (2019), *Optuna: A next-generation hyperparameter optimization framework*
 - Tejero-Cantero et al. (2020), *sbi: A toolkit for simulation-based inference*; Rozet et al., *zuko: Normalizing flows in PyTorch*
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/D-Gebauer/sbikit/blob/main/LICENSE).
