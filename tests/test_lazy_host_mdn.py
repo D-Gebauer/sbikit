@@ -130,18 +130,21 @@ def test_mdn_layers_and_sampling():
 def test_kept_mdn_is_the_best_epoch_and_saves(tmp_path, linear_model, device):
     x, theta = _data(linear_model, n=500)
     tr, va = slice(0, 400), slice(400, 500)
+    # validation parameters in reversed order do not belong to their data vectors: the validation loss is lowest
+    # while the density is still wide and grows as the network learns, so the best epoch is one of the first
+    theta_va = theta[va][::-1].copy()
     comp = VMIMCompressor(2, {"epochs": 40, "patience": 40, "keep_mdn": True, "mdn_layers": 0, "components": 3,
                               "lr": 0.02, "schedule": "constant"}, device, seed=2)
-    comp.fit(x[tr], theta[tr], x[va], theta[va])
+    comp.fit(x[tr], theta[tr], x[va], theta_va)
     assert int(np.argmin(comp.history)) < len(comp.history) - 1          # the last epoch is not the best one
-    lp = comp.mdn_log_prob(x[va], theta[va])
-    scaled_nll = -(lp - np.asarray(comp.t_scaler.log_det(theta[va]))).mean()
+    lp = comp.mdn_log_prob(x[va], theta_va)
+    scaled_nll = -(lp - np.asarray(comp.t_scaler.log_det(theta_va))).mean()
     assert scaled_nll == pytest.approx(comp.best_val_loss, rel=1e-4, abs=1e-4)
     assert comp.mdn_log_prob(x[400], theta[va][:3]).shape == (3,)
 
     sk.save(comp, tmp_path / "vmim.pt")
     loaded = sk.load(tmp_path / "vmim.pt", device)
-    np.testing.assert_allclose(loaded.mdn_log_prob(x[va], theta[va]), lp, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(loaded.mdn_log_prob(x[va], theta_va), lp, rtol=1e-5, atol=1e-5)
     dropped = VMIMCompressor(2, {"epochs": 2}, device, seed=2)
     dropped.fit(x[tr], theta[tr], x[va], theta[va])
     with pytest.raises(RuntimeError, match="keep_mdn"):
