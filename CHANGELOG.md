@@ -32,6 +32,14 @@ Checkpoints written by 0.2.0 load unchanged; results for a given seed are unchan
 - `NetConfig(input_scaling_kwargs={...})`: constructor arguments of a registered input scaler. A scaler class with
   `lazy_fit = True` is fitted from a lazy view of the training rows with `data_location="host"` (to read them in
   chunks) instead of an in-memory copy.
+- Documentation (Sphinx, Read the Docs), continuous integration and citation files.
+
+### Changed
+
+- Sampling needs torchemcee >= 0.2.0, whose `thin_by` keeps the state after every `thin_by` moves as emcee does;
+  an older torchemcee raises a `RuntimeError`. Chains for a given seed are unchanged.
+- `tarp` is no longer in the `test` extra. The test that compares the TARP coverage with the `tarp` package is
+  skipped unless it is installed from GitHub (`Ciela-Institute/tarp`); its release on PyPI, 0.1.1, fails that test.
 
 ## 0.2.0
 

@@ -15,6 +15,8 @@ is ``thin`` steps after burn-in). ``block`` and ``max_steps`` are rounded down t
 and the thinning is regular across blocks. This is the same with ``adaptive=True`` (convergence
 check after every block) and ``adaptive=False`` (one check after ``max_steps``).
 
+The thinning needs torchemcee >= 0.2.0, which keeps the state after every ``thin_by`` moves as emcee does.
+
 The snooker move needs torchemcee >= 0.1.1. The ``DESnookerMove`` of emcee 3.1.6 and of torchemcee
 0.1.0 does not follow ter Braak & Vrugt (2008): it scales the proposal by ``(x - z) / sqrt|x - z|``
 and uses the exponent (d - 1) / 2, where the paper has the unit vector and d - 1. On a flat 9-d box
@@ -25,7 +27,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import itertools
 import json
 import logging
 import time
@@ -84,11 +85,13 @@ def register_move(name: str, cls=None, overwrite: bool = False):
 
 
 def _check_torchemcee():
-    """torchemcee < 0.1.1 has emcee's biased DESnookerMove (too narrow posteriors)."""
+    """torchemcee < 0.2.0 keeps the first move of each ``thin_by`` moves, not the last as emcee does;
+    torchemcee < 0.1.1 also has emcee's biased DESnookerMove (too narrow posteriors)."""
     v = tuple(int(p) for p in torchemcee.__version__.split(".")[:3] if p.isdigit())
-    if v < (0, 1, 1):
-        raise RuntimeError(f"torchemcee {torchemcee.__version__} has the biased emcee snooker move; "
-                           "install torchemcee >= 0.1.1 (git tag v0.1.1)")
+    if v < (0, 2, 0):
+        raise RuntimeError(f"torchemcee {torchemcee.__version__} thins the chain differently"
+                           f"{' and has the biased emcee snooker move' if v < (0, 1, 1) else ''}; "
+                           "install torchemcee >= 0.2.0")
 
 
 _MOVES_FORMAT = ("a preset name, a torchemcee Move, or a list whose items are a Move, [move_or_name, weight] or "
@@ -462,7 +465,7 @@ class LogitBox:
         return torch.logit(((theta - self.low) / self.width).clamp(1e-6, 1 - 1e-6))
 
     def log_jacobian(self, u):
-        """log |d theta / d u|, summed over the parameters: (..., P) -> (...)."""
+        """``log |d theta / d u|``, summed over the parameters: (..., P) -> (...)."""
         return (F.logsigmoid(u) + F.logsigmoid(-u)).sum(-1) + torch.log(self.width).sum(-1)
 
     def wrap(self, log_prob_fn):
@@ -1040,6 +1043,7 @@ def _sample_batch(likelihood, x_obs, priors, low, high, cfg, mode, centre, sd, w
                          "not span the parameter space (a parameter has the same value for all walkers, or the "
                          "walkers are linearly dependent): check init_sd / init_walkers")
 
+    _check_torchemcee()
     sampler = torchemcee.EnsembleSampler(target_fn, ndim, W, B, moves=_moves(cfg), device=device, generator=gen)
     thin = cfg.thin
     n_block, n_max = cfg.block // thin, cfg.max_steps // thin
@@ -1047,12 +1051,10 @@ def _sample_batch(likelihood, x_obs, priors, low, high, cfg, mode, centre, sd, w
     while True:
         n = min(n_block, n_max - kept) if cfg.adaptive else n_max
         # the first kept state of a block is `thin` steps after the last state of the previous block (or after
-        # burn-in), and the generator is left at its n-th kept state: every step taken counts
-        steps = sampler.sample(start if state is None else None, n, thin_by=thin, progress=False,
-                               discard=(cfg.burn_in if state is None else 0) + thin - 1)
-        for state in itertools.islice(steps, n):
+        # burn-in) and its last kept state is the last step taken: every step taken counts
+        for state in sampler.sample(start if state is None else None, n, thin_by=thin, progress=False,
+                                    discard=cfg.burn_in if state is None else 0):
             pass
-        steps.close()
         kept += n
         chain = sampler.get_chain(numpy=False)
         chain = chain[len(chain) // 2:]

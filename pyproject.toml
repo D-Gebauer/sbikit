@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sbikit"
 version = "0.3.0"
-description = "Simulation-based inference for cosmology: compression (MOPED, MSE, VMIM, hierarchical VMIM, IMNN), neural likelihood estimation, batched GPU ensemble MCMC, TARP and figure-of-merit metrics, Optuna hyperparameter searches"
+description = "Simulation-based inference for cosmology: compression (MOPED, MSE, moment networks, VMIM, hierarchical VMIM, IMNN), neural likelihood estimation, batched GPU ensemble MCMC, TARP and figure-of-merit metrics, Optuna hyperparameter searches"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -29,16 +29,24 @@ dependencies = [
     "sbi>=0.27,<0.28",
     "zuko>=1.6,<1.7",
     "optuna>=4.0",
-    "torchemcee @ git+https://github.com/D-Gebauer/torchemcee@v0.1.1",   # >= 0.1.1: corrected snooker move
+    "torchemcee @ git+https://github.com/D-Gebauer/torchemcee@925124ce8a38485a188392fc3a783989164cdbc1",   # 0.2.0: thinning as in emcee
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "tarp @ git+https://github.com/maho3/tarp.git"]
+test = ["pytest>=8"]
 examples = ["matplotlib>=3.8", "ipykernel", "nbconvert"]
+docs = [
+    "sphinx>=7.0",
+    "myst-parser>=3.0",
+    "furo>=2024.1",
+    "sphinx-copybutton>=0.5",
+    "sphinx-design>=0.6",
+]
 
 [project.urls]
 Homepage = "https://github.com/D-Gebauer/sbikit"
 Repository = "https://github.com/D-Gebauer/sbikit"
+Documentation = "https://sbikit.readthedocs.io"
 Issues = "https://github.com/D-Gebauer/sbikit/issues"
 
 [tool.setuptools.packages.find]
